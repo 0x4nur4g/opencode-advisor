@@ -1,0 +1,125 @@
+import { describe, it, expect } from "bun:test"
+import { parseOptions, parseModelRef, slugify } from "../src/options.js"
+
+describe("parseOptions", () => {
+  it("returns disabled when explicitly disabled", () => {
+    const opts = parseOptions({ enabled: false })
+    expect(opts.enabled).toBe(false)
+    expect(opts.advisors).toEqual([])
+  })
+
+  it("enables with enabled: true", () => {
+    const opts = parseOptions({ enabled: true, defaultModel: "anthropic/claude-sonnet-4-5#medium" })
+    expect(opts.enabled).toBe(true)
+  })
+
+  it("parses defaultModel", () => {
+    const opts = parseOptions({ enabled: true, defaultModel: "anthropic/claude-sonnet-4-5#medium" })
+    expect(opts.defaultModel).toEqual({ providerID: "anthropic", modelID: "claude-sonnet-4-5", variant: "medium" })
+  })
+
+  it("parses advisor with default model", () => {
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    expect(opts.advisors).toHaveLength(1)
+    expect(opts.advisors[0].slug).toBe("skeptic")
+    expect(opts.advisors[0].model).toBeUndefined()
+  })
+
+  it("parses advisor with explicit model", () => {
+    const opts = parseOptions({
+      enabled: true,
+      advisors: [{ name: "Verifier", model: "openai/gpt-5-mini#high" }],
+    })
+    expect(opts.advisors[0].model).toEqual({ providerID: "openai", modelID: "gpt-5-mini", variant: "high" })
+  })
+
+  it("rejects model and followPrimary together", () => {
+    expect(() =>
+      parseOptions({
+        enabled: true,
+        advisors: [{ name: "X", model: "openai/gpt-5-mini", followPrimary: true }],
+      }),
+    ).toThrow("mutually exclusive")
+  })
+
+  it("rejects duplicate slugs", () => {
+    expect(() =>
+      parseOptions({
+        enabled: true,
+        advisors: [{ name: "Skeptic" }, { name: "skeptic!" }],
+      }),
+    ).toThrow("Duplicate")
+  })
+
+  it("rejects empty name", () => {
+    expect(() =>
+      parseOptions({ enabled: true, advisors: [{ name: "" }] }),
+    ).toThrow("non-empty")
+  })
+
+  it("rejects unknown keys", () => {
+    expect(() => parseOptions({ enabled: true, bogus: true })).toThrow("Unknown key")
+  })
+
+  it("applies defaults to review options", () => {
+    const opts = parseOptions({ enabled: true })
+    expect(opts.review.mode).toBe("async")
+    expect(opts.review.maxParallel).toBe(3)
+    expect(opts.review.timeoutMs).toBe(30000)
+    expect(opts.review.maxInputChars).toBe(30000)
+    expect(opts.review.syncBacklog).toBe("off")
+  })
+
+  it("applies defaults to delivery options", () => {
+    const opts = parseOptions({ enabled: true })
+    expect(opts.delivery.immuneTurns).toBe(3)
+    expect(opts.delivery.wakeOnTerminalBlocker).toBe(true)
+    expect(opts.delivery.hardInterruptBlockers).toBe(false)
+  })
+
+  it("clamps maxParallel to 1..8", () => {
+    const opts = parseOptions({ enabled: true, review: { maxParallel: 100 } })
+    expect(opts.review.maxParallel).toBe(8)
+    const opts2 = parseOptions({ enabled: true, review: { maxParallel: 0 } })
+    expect(opts2.review.maxParallel).toBe(1)
+  })
+
+  it("empty roster is valid", () => {
+    const opts = parseOptions({ enabled: true, advisors: [] })
+    expect(opts.advisors).toEqual([])
+  })
+})
+
+describe("parseModelRef", () => {
+  it("parses provider/model#variant", () => {
+    expect(parseModelRef("anthropic/claude-sonnet-4-5#medium")).toEqual({
+      providerID: "anthropic",
+      modelID: "claude-sonnet-4-5",
+      variant: "medium",
+    })
+  })
+
+  it("parses without variant", () => {
+    expect(parseModelRef("openai/gpt-5-mini")).toEqual({
+      providerID: "openai",
+      modelID: "gpt-5-mini",
+      variant: undefined,
+    })
+  })
+
+  it("returns undefined for missing slash", () => {
+    expect(parseModelRef("invalid")).toBeUndefined()
+  })
+})
+
+describe("slugify", () => {
+  it("normalizes names", () => {
+    expect(slugify("Skeptic")).toBe("skeptic")
+    expect(slugify("Code Reviewer")).toBe("code-reviewer")
+    expect(slugify("  Multi  Word  ")).toBe("multi-word")
+  })
+})
