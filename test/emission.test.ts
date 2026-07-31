@@ -96,29 +96,40 @@ describe("buildAdvisoryDescription", () => {
 })
 
 describe("decideDelivery", () => {
-  it("queues when running", () => {
+  it("steers concern when running (no resume)", () => {
     const state = createEmissionState()
     state.status = "running"
     const d = decideDelivery(state, "concern", true)
     expect(d.resume).toBe(false)
     expect(d.deliver).toBe(true)
+    expect(d.steer).toBe(true)
   })
 
-  it("preserves terminal concern", () => {
+  it("queues nit when running", () => {
+    const state = createEmissionState()
+    state.status = "running"
+    const d = decideDelivery(state, "nit", true)
+    expect(d.resume).toBe(false)
+    expect(d.steer).toBe(false)
+  })
+
+  it("preserves terminal concern without steer", () => {
     const state = createEmissionState()
     state.status = "idle"
     state.terminalAnswer = true
     const d = decideDelivery(state, "concern", true)
     expect(d.resume).toBe(false)
     expect(d.deliver).toBe(true)
+    expect(d.steer).toBe(false)
   })
 
-  it("wakes terminal blocker", () => {
+  it("wakes terminal blocker with steer", () => {
     const state = createEmissionState()
     state.status = "idle"
     state.terminalAnswer = true
     const d = decideDelivery(state, "blocker", true)
     expect(d.resume).toBe(true)
+    expect(d.steer).toBe(true)
   })
 
   it("does not wake terminal blocker when disabled", () => {
@@ -127,6 +138,7 @@ describe("decideDelivery", () => {
     state.terminalAnswer = true
     const d = decideDelivery(state, "blocker", false)
     expect(d.resume).toBe(false)
+    expect(d.steer).toBe(false)
   })
 
   it("suppresses resume when user interrupted", () => {
@@ -134,6 +146,7 @@ describe("decideDelivery", () => {
     state.userInterrupted = true
     const d = decideDelivery(state, "blocker", true)
     expect(d.resume).toBe(false)
+    expect(d.steer).toBe(false)
   })
 
   it("suppresses resume during cooldown", () => {
@@ -141,37 +154,76 @@ describe("decideDelivery", () => {
     state.cooldownRemaining = 2
     const d = decideDelivery(state, "concern", true)
     expect(d.resume).toBe(false)
+    expect(d.steer).toBe(false)
   })
 
-  it("resumes idle incomplete concern", () => {
+  it("resumes idle incomplete concern with steer", () => {
     const state = createEmissionState()
     state.status = "idle"
     state.terminalAnswer = false
     const d = decideDelivery(state, "concern", true)
     expect(d.resume).toBe(true)
+    expect(d.steer).toBe(true)
   })
 })
 
 describe("shouldArmCooldown", () => {
-  it("arms after concern", () => {
+  it("arms after steered concern", () => {
     const state = createEmissionState()
-    expect(shouldArmCooldown(state, "concern", 3)).toBe(true)
+    state.status = "running"
+    const d = decideDelivery(state, "concern", true)
+    expect(shouldArmCooldown(d)).toBe(true)
   })
 
-  it("arms after blocker", () => {
+  it("arms after steered blocker", () => {
     const state = createEmissionState()
-    expect(shouldArmCooldown(state, "blocker", 3)).toBe(true)
+    state.status = "idle"
+    state.terminalAnswer = false
+    const d = decideDelivery(state, "blocker", true)
+    expect(shouldArmCooldown(d)).toBe(true)
   })
 
   it("does not arm after nit", () => {
     const state = createEmissionState()
-    expect(shouldArmCooldown(state, "nit", 3)).toBe(false)
+    state.status = "running"
+    const d = decideDelivery(state, "nit", true)
+    expect(shouldArmCooldown(d)).toBe(false)
   })
 
   it("does not arm when interrupted", () => {
     const state = createEmissionState()
     state.userInterrupted = true
-    expect(shouldArmCooldown(state, "blocker", 3)).toBe(false)
+    const d = decideDelivery(state, "blocker", true)
+    expect(shouldArmCooldown(d)).toBe(false)
+  })
+
+  it("does not arm for preserved terminal concern", () => {
+    const state = createEmissionState()
+    state.status = "idle"
+    state.terminalAnswer = true
+    const d = decideDelivery(state, "concern", true)
+    expect(d.steer).toBe(false)
+    expect(shouldArmCooldown(d)).toBe(false)
+  })
+})
+
+describe("checkEmission FIFO escalation", () => {
+  it("does not leave duplicate order entries on escalation", () => {
+    const state = createEmissionState(3)
+    checkEmission(state, "A", "nit", "same note text")
+    checkEmission(state, "B", "nit", "other one")
+    checkEmission(state, "A", "concern", "same note text")
+    // Escalation should replace, not double-count A
+    expect(state.seenAdviceOrder.filter((k) => k.includes("same")).length).toBe(1)
+    expect(state.seenAdvice.size).toBe(2)
+  })
+
+  it("records recent notes with original text", () => {
+    const state = createEmissionState()
+    checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
+    expect(state.recentNotes).toHaveLength(1)
+    expect(state.recentNotes[0].note).toBe("Narrow the catch block")
+    expect(state.recentNotes[0].advisor).toBe("Skeptic")
   })
 })
 
@@ -183,6 +235,7 @@ describe("resetEmissionState", () => {
     state.terminalAnswer = true
     resetEmissionState(state)
     expect(state.seenAdvice.size).toBe(0)
+    expect(state.recentNotes).toHaveLength(0)
     expect(state.cooldownRemaining).toBe(0)
     expect(state.terminalAnswer).toBe(false)
   })

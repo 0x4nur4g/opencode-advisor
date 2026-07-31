@@ -584,6 +584,8 @@ On primary context hook:
 5. Remove this plugin's synthetic advisories.
 6. Do not review the first user prompt alone.
 
+Session location discovery (`ctx.session.get`) is detached from the hook: it runs in the background, bounded by a short timeout, and never blocks the hook's return. On timeout it retries on the next dispatch; on rejection it falls back to `process.cwd()`. Consequence: a review whose step ends before the first `session.get` resolves briefly uses the cwd fallback for advisor-session identity and watchdog discovery. This is acceptable — the first turn rarely produces a reviewable terminal step, and the next dispatch reattempts with the correct location.
+
 On stream disconnect/overflow:
 
 1. Mark runtimes desynced.

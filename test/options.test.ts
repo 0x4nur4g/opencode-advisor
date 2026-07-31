@@ -65,6 +65,10 @@ describe("parseOptions", () => {
     expect(() => parseOptions({ enabled: true, bogus: true })).toThrow("Unknown key")
   })
 
+  it("rejects invalid defaultModel", () => {
+    expect(() => parseOptions({ enabled: true, defaultModel: "not-a-valid-ref" })).toThrow(/missing provider\/model separator/)
+  })
+
   it("applies defaults to review options", () => {
     const opts = parseOptions({ enabled: true })
     expect(opts.review.mode).toBe("async")
@@ -81,11 +85,9 @@ describe("parseOptions", () => {
     expect(opts.delivery.hardInterruptBlockers).toBe(false)
   })
 
-  it("clamps maxParallel to 1..8", () => {
-    const opts = parseOptions({ enabled: true, review: { maxParallel: 100 } })
-    expect(opts.review.maxParallel).toBe(8)
-    const opts2 = parseOptions({ enabled: true, review: { maxParallel: 0 } })
-    expect(opts2.review.maxParallel).toBe(1)
+  it("rejects maxParallel outside 1..8", () => {
+    expect(() => parseOptions({ enabled: true, review: { maxParallel: 100 } })).toThrow(/maxParallel must be 1\.\.8/)
+    expect(() => parseOptions({ enabled: true, review: { maxParallel: 0 } })).toThrow(/maxParallel must be 1\.\.8/)
   })
 
   it("empty roster is valid", () => {
@@ -111,8 +113,8 @@ describe("parseModelRef", () => {
     })
   })
 
-  it("returns undefined for missing slash", () => {
-    expect(parseModelRef("invalid")).toBeUndefined()
+  it("throws for missing slash", () => {
+    expect(() => parseModelRef("invalid")).toThrow(/missing provider\/model separator/)
   })
 })
 

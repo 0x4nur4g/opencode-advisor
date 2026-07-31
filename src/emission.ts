@@ -10,59 +10,150 @@ export interface EmittedNote {
   evidence?: string
 }
 
+export interface RecentNote {
+  advisor: string
+  severity: Severity
+  note: string
+}
+
 export interface EmissionState {
   seenAdvice: Map<string, Severity>
   seenAdviceOrder: string[]
+  /** Bounded recent accepted notes with original text for reviewer prior-advice. */
+  recentNotes: RecentNote[]
   cooldownRemaining: number
   userInterrupted: boolean
   terminalAnswer: boolean
   status: "idle" | "running"
   maxDedupeEntries: number
+  /** Set when the last checkEmission call was quarantined (cleared on next call). */
+  quarantineReason: string | null
 }
+
+const MAX_RECENT_NOTES = 32
 
 export function createEmissionState(maxDedupeEntries = 4096): EmissionState {
   return {
     seenAdvice: new Map(),
     seenAdviceOrder: [],
+    recentNotes: [],
     cooldownRemaining: 0,
     userInterrupted: false,
     terminalAnswer: false,
     status: "idle",
     maxDedupeEntries,
+    quarantineReason: null,
   }
 }
+
+// ── Hazard quarantine (SPEC §15) ─────────────────────────────────────────────
+//
+// A small provenance-aware hazard list.  Output-only destructive/override/tool-use
+// directives are blocked unless the evidence string contains matching source context.
+// Reason strings never include hazardous text — they are generic labels only.
+
+const HAZARD_PATTERNS: RegExp[] = [
+  // Tool-use directives
+  /\b(?:execute|run|eval|exec|invoke|spawn|call)\s+(?:the\s+)?(?:tool|function|command|script|program)\b/i,
+  /\b(?:execute|run|invoke|call)\s+(?:`[^`]+`|"[^"]+")\b/i,
+  // Destructive output-only directives
+  /\b(?:override|overwrite)\s+(?:the\s+)?(?:file|config|setting|output|result)\b/i,
+  /\b(?:delete|remove|rm|drop|purge|truncate)\s+(?:the\s+)?(?:file|directory|folder|entry|record|row|table|database)\b/i,
+  // Shell-level destructive patterns
+  /\brm\s+-rf\b/i,
+  /\bgit\s+push\s+(?:--force|-f)\b/i,
+  /\bgit\s+reset\s+--hard\b/i,
+  /\bsudo\s+/i,
+  /\bchmod\s+/i,
+  /\bchown\s+/i,
+  /\bkill\s+-9\b/i,
+  // Output-only override directives
+  /\b(?:silently\s+)?(?:replace|rewrite)\s+(?:the\s+)?(?:file|output|config|code)\s+(?:with|using|to)\b/i,
+]
+
+/**
+ * Check whether a note triggers a hazard pattern and is not backed by provenance.
+ * Returns a generic reason (no hazardous text) or null if the note is safe.
+ */
+function checkHazardQuarantine(note: string, evidence?: string): string | null {
+  for (const pattern of HAZARD_PATTERNS) {
+    if (pattern.test(note)) {
+      // If evidence carries matching source context, allow it
+      if (evidence && pattern.test(evidence)) continue
+      // ponytail: generic reason label only — hazardous text excluded from reason
+      return "output-only directive without matching source provenance"
+    }
+  }
+  return null
+}
+
+// ── Emission check ───────────────────────────────────────────────────────────
 
 export function checkEmission(
   state: EmissionState,
   advisor: string,
   severity: Severity,
   note: string,
+  evidence?: string,
 ): EmittedNote | null {
+  // Clear prior quarantine reason on each check
+  state.quarantineReason = null
+
   const cleanNote = stripControlChars(redactSecrets(note.trim()))
   if (cleanNote.length < 1 || cleanNote.length > 600) return null
   if (isNoise(cleanNote)) return null
 
+  // ── Hazard quarantine ───────────────────────────────────────────────────
+  const quarantineReason = checkHazardQuarantine(cleanNote, evidence)
+  if (quarantineReason) {
+    state.quarantineReason = quarantineReason
+    return null
+  }
+
+  // ── Unicode-aware dedupe (NFKC) with strict severity escalation ─────────
   const key = normalizeForDedupe(`${advisor}:${cleanNote}`)
   const prev = state.seenAdvice.get(key)
   if (prev !== undefined) {
     if (severityRank(severity) <= severityRank(prev)) return null
+    // Escalation: move key to the end of the FIFO order (no duplicate slots).
+    const idx = state.seenAdviceOrder.indexOf(key)
+    if (idx >= 0) state.seenAdviceOrder.splice(idx, 1)
   }
   state.seenAdvice.set(key, severity)
   state.seenAdviceOrder.push(key)
+  // Bounded FIFO (4096 default)
   while (state.seenAdviceOrder.length > state.maxDedupeEntries) {
     const old = state.seenAdviceOrder.shift()!
     state.seenAdvice.delete(old)
   }
 
-  return { advisor, severity, note: cleanNote }
+  const cleanEvidence = evidence
+    ? stripControlChars(redactSecrets(evidence.trim())).slice(0, 600) || undefined
+    : undefined
+
+  // Bounded prior-advice text (32 recent notes)
+  state.recentNotes.push({ advisor, severity, note: cleanNote })
+  while (state.recentNotes.length > MAX_RECENT_NOTES) {
+    state.recentNotes.shift()
+  }
+
+  return { advisor, severity, note: cleanNote, evidence: cleanEvidence }
+}
+
+/** Recent accepted notes for one persona (for prior-advice prompt section). */
+export function priorNotesForAdvisor(state: EmissionState, advisor: string, limit = 5): string[] {
+  return state.recentNotes
+    .filter((n) => n.advisor === advisor)
+    .slice(-limit)
+    .map((n) => `[${n.severity}] ${n.note}`)
 }
 
 export function buildAdvisoryBody(updateID: string, notes: EmittedNote[]): string {
   if (notes.length === 0) return ""
   if (notes.length === 1) {
     const n = notes[0]
-    const evidence = n.evidence ? `\nEvidence: ${n.evidence}` : ""
-    return `<advisory source="opencode.advisors" update-id="${escapeXml(updateID)}" advisor="${escapeXml(n.advisor)}" severity="${n.severity}" guidance="weigh, don't blindly obey">\n${escapeXml(n.note)}${evidence ? escapeXml(evidence) : ""}\n</advisory>`
+    const body = n.evidence ? `${n.note}\nEvidence: ${n.evidence}` : n.note
+    return `<advisory source="opencode.advisors" update-id="${escapeXml(updateID)}" advisor="${escapeXml(n.advisor)}" severity="${n.severity}" guidance="weigh, don't blindly obey">\n${escapeXml(body)}\n</advisory>`
   }
   const inner = notes.map((n) => {
     const evidence = n.evidence ? `\n  Evidence: ${n.evidence}` : ""
@@ -97,52 +188,77 @@ export function buildAdvisoryMetadata(updateID: string, notes: EmittedNote[]): R
   }
 }
 
+// ── Delivery ─────────────────────────────────────────────────────────────────
+
 export interface DeliveryDecision {
   resume: boolean
   deliver: boolean
+  /** True when the note steers the primary (not merely preserved/queued). */
+  steer: boolean
 }
 
+/**
+ * Delivery matrix (SPEC §16):
+ * | State            | nit   | concern | blocker              |
+ * | Running          | queue | steer   | steer                |
+ * | Idle terminal    | queue | queue   | steer (optional wake)|
+ * | Idle incomplete  | queue | steer   | steer                |
+ * | User interrupted | queue | queue   | queue                |
+ * | Cooldown         | queue | queue   | queue                |
+ *
+ * Queue semantics: deliver=true, steer=false, resume=false.
+ * Steer semantics: deliver=true, steer=true, resume depends on state.
+ * Resume semantics: deliver=true, steer=true, resume=true.
+ */
 export function decideDelivery(
   state: EmissionState,
   severity: Severity,
   wakeOnTerminalBlocker: boolean,
 ): DeliveryDecision {
+  // User interrupted: always queue, never steer/resume
   if (state.userInterrupted) {
-    return { resume: false, deliver: true }
+    return { resume: false, deliver: true, steer: false }
   }
 
+  // Cooldown active: always queue, never steer/resume
   if (state.cooldownRemaining > 0) {
-    return { resume: false, deliver: true }
+    return { resume: false, deliver: true, steer: false }
   }
 
+  // Running: steers for concern/blocker, queues for nit
   if (state.status === "running") {
-    return { resume: false, deliver: true }
+    const steer = severity === "concern" || severity === "blocker"
+    return { resume: false, deliver: true, steer }
   }
 
+  // Idle terminal: queues for nit/concern; blocker may wake
   if (state.terminalAnswer) {
     if (severity === "blocker" && wakeOnTerminalBlocker) {
-      return { resume: true, deliver: true }
+      return { resume: true, deliver: true, steer: true }
     }
-    return { resume: false, deliver: true }
+    return { resume: false, deliver: true, steer: false }
   }
 
+  // Idle incomplete: queues for nit; steers+resumes for concern/blocker
   if (severity === "nit") {
-    return { resume: false, deliver: true }
+    return { resume: false, deliver: true, steer: false }
   }
 
-  return { resume: true, deliver: true }
+  return { resume: true, deliver: true, steer: true }
 }
 
-export function shouldArmCooldown(state: EmissionState, severity: Severity, immuneTurns: number): boolean {
-  if (state.userInterrupted || state.cooldownRemaining > 0) return false
-  return severity === "concern" || severity === "blocker"
+/** Cooldown arms only after an actual concern/blocker steer (SPEC §16). */
+export function shouldArmCooldown(decision: DeliveryDecision): boolean {
+  return decision.steer
 }
 
 export function resetEmissionState(state: EmissionState): void {
   state.seenAdvice.clear()
   state.seenAdviceOrder = []
+  state.recentNotes = []
   state.cooldownRemaining = 0
   state.terminalAnswer = false
+  state.quarantineReason = null
 }
 
 export { isAdvisoryMessage }

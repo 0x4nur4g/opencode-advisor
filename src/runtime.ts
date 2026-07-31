@@ -3,28 +3,190 @@ import type { RuntimePluginContext, Severity } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import { deterministicSessionID, advisorAgentID } from "./options.js"
 import type { StepBuffer, ReviewUpdate } from "./transcript.js"
-import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage } from "./transcript.js"
-import { createEmissionState, checkEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, shouldArmCooldown, resetEmissionState } from "./emission.js"
+import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
+import { createEmissionState, checkEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, shouldArmCooldown, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
 import type { EmissionState, EmittedNote } from "./emission.js"
 import { runReview } from "./review.js"
-import { buildReviewerPrompt } from "./prompt.js"
+import { buildReviewerPrompt, BASE_POLICY } from "./prompt.js"
 import { discoverWatchdog } from "./guidance.js"
+import {
+  type GlobalSemaphore,
+  type AdvisorHealth,
+  type AdvisorMetrics,
+  type PrimaryRuntime,
+  type SyntheticLedgerEntry,
+  type CoalescedUpdate,
+  type AdvisorDump,
+  createGlobalSemaphore,
+  acquireSlot,
+  releaseSlot,
+  createAdvisorHealth,
+  createAdvisorMetrics,
+} from "./runtime-types.js"
+import {
+  estimateTokens,
+  recordRequest,
+  recordSilence,
+  recordAccepted,
+  recordSuppressed,
+  recordMalformed,
+  recordQuarantined,
+  recordLatency,
+  recordTimeout,
+  recordRetry,
+  recordPause,
+  recordHalt,
+  recordQueueDepth,
+  recordDropped,
+  transitionHealth,
+  recordSuccess,
+  recordTransientFailure,
+  recordDropCycle,
+  recordQuotaExhausted,
+  recordPermanentFailure,
+  shouldDropBacklog,
+  formatDump,
+} from "./metrics.js"
 
-interface PrimaryRuntime {
-  sessionID: string
-  lastFingerprint: string[]
-  stepBuffers: Map<string, StepBuffer>
-  pending: ReviewUpdate[]
-  emission: EmissionState
-  advisorSessionIDs: Map<string, string>
-  advisorSessionsCreated: boolean
-  desynced: boolean
-  projectRoot: string
-  sessionDir: string
-  locationInitialized: boolean
-  processing: boolean
-  watchdogCache: string | null | undefined
+// ── Constants ──
+
+/** Default bound for host RPCs invoked from the synchronous-feeling hook path. */
+export const HOOK_RPC_TIMEOUT_MS = 5000
+
+/** Max time to wait for sync backlog drain in the context hook (SPEC §11.3). */
+const SYNC_BACKLOG_MAX_WAIT_MS = 30_000
+
+/** Max synthetic ledger entries retained per primary. */
+const MAX_SYNTHETIC_LEDGER = 64
+
+/** Max reconnect attempts before giving up on event stream. */
+const MAX_RECONNECT_ATTEMPTS = 5
+
+/** Base reconnect delay in ms (doubles each attempt). */
+const RECONNECT_BASE_DELAY_MS = 500
+
+/** Max reconnect delay in ms. */
+const RECONNECT_MAX_DELAY_MS = 16_000
+
+// ── Hard interruption stance (SPEC §8.1 / §28.5) ──
+
+/**
+ * Hard interruption (calling `session.interrupt` to cancel an in-flight primary
+ * tool) is **intentionally unsupported** in this release. The spec safety gate
+ * (§8.1) defers it until user-vs-plugin interruption can be distinguished
+ * reliably. Synthetic steer redirects a later boundary without cancelling
+ * in-flight work. `hardInterruptBlockers` is accepted in config but ignored
+ * at runtime.
+ */
+
+// ── Helpers ──
+
+/**
+ * Race a promise against a timeout and an optional abort signal. Resolves to
+ * the value on success, or `undefined` on timeout/abort/rejection. Never throws,
+ * never hangs — used on the primary dispatch path where a hung host RPC would
+ * freeze the whole session (SPEC §7 pre-dispatch context hook).
+ */
+async function boundedCall<T>(
+  promise: Promise<T>,
+  timeoutMs: number = HOOK_RPC_TIMEOUT_MS,
+  signal?: AbortSignal | null,
+): Promise<T | undefined> {
+  if (signal?.aborted) return undefined
+  let timer: NodeJS.Timeout | undefined
+  let settle: (() => void) | null = null
+  const timeout = new Promise<undefined>((resolve) => {
+    settle = () => resolve(undefined)
+    timer = setTimeout(() => resolve(undefined), timeoutMs)
+  })
+  let onAbort: (() => void) | null = null
+  if (signal && settle) {
+    const fire = settle
+    onAbort = fire
+    signal.addEventListener("abort", onAbort, { once: true })
+  }
+  try {
+    return await Promise.race([
+      promise.then(
+        (v) => v,
+        () => undefined,
+      ),
+      timeout,
+    ]) as T | undefined
+  } finally {
+    clearTimeout(timer)
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+  }
 }
+
+// ── Coalescing (SPEC §11.1) ──
+
+/**
+ * Coalesce pending ReviewUpdates into fewer batches, bounded by maxInputChars.
+ * Never merge across a resync boundary.
+ */
+function coalescePending(updates: ReviewUpdate[], maxInputChars: number): CoalescedUpdate[] {
+  if (updates.length === 0) return []
+  const coalesced: CoalescedUpdate[] = []
+  let current: CoalescedUpdate | null = null
+  let currentLen = 0
+
+  for (const u of updates) {
+    // Never merge across resync or across different states
+    if (current && current.state !== u.state) {
+      coalesced.push(current)
+      current = null
+      currentLen = 0
+    }
+    // Resync updates are always standalone
+    if (u.state === "resync") {
+      if (current) { coalesced.push(current); current = null; currentLen = 0 }
+      coalesced.push({
+        assistantMessageIDs: [u.assistantMessageID],
+        transcript: u.transcript,
+        state: u.state,
+        sessionID: u.sessionID,
+        agent: u.agent,
+        model: u.model,
+      })
+      continue
+    }
+
+    if (!current) {
+      current = {
+        assistantMessageIDs: [u.assistantMessageID],
+        transcript: u.transcript,
+        state: u.state,
+        sessionID: u.sessionID,
+        agent: u.agent,
+        model: u.model,
+      }
+      currentLen = u.transcript.length
+    } else {
+      const combinedLen = currentLen + u.transcript.length + 1 // +1 for newline
+      if (combinedLen <= maxInputChars) {
+        current.assistantMessageIDs.push(u.assistantMessageID)
+        current.transcript = current.transcript + "\n\n---\n\n" + u.transcript
+        currentLen = combinedLen
+      } else {
+        coalesced.push(current)
+        current = {
+          assistantMessageIDs: [u.assistantMessageID],
+          transcript: u.transcript,
+          state: u.state,
+          sessionID: u.sessionID,
+          agent: u.agent,
+          model: u.model,
+        }
+        currentLen = u.transcript.length
+      }
+    }
+  }
+  if (current) coalesced.push(current)
+  return coalesced
+}
+
+// ── AdvisorRuntime ──
 
 export class AdvisorRuntime {
   private ctx: RuntimePluginContext
@@ -34,12 +196,38 @@ export class AdvisorRuntime {
   private eventIterator: AsyncIterator<unknown> | null = null
   private stopped = false
   private abortSignal: AbortSignal | null = null
+  private rpcTimeoutMs: number
 
-  constructor(ctx: RuntimePluginContext, options: ParsedOptions, abortSignal?: AbortSignal) {
+  // ── Global generation semaphore (SPEC §11.1) ──
+  private globalSemaphore: GlobalSemaphore
+
+  // ── Per-advisor health & metrics (SPEC §18 / §20) ──
+  private advisorHealth = new Map<string, AdvisorHealth>()
+  private advisorMetrics = new Map<string, AdvisorMetrics>()
+
+  // ── Reconnect state ──
+  private reconnectAttempt = 0
+
+  constructor(ctx: RuntimePluginContext, options: ParsedOptions, abortSignal?: AbortSignal, rpcTimeoutMs?: number) {
     this.ctx = ctx
     this.options = options
     this.abortSignal = abortSignal ?? null
+    this.rpcTimeoutMs = rpcTimeoutMs ?? HOOK_RPC_TIMEOUT_MS
+    this.globalSemaphore = createGlobalSemaphore(options.review.maxParallel)
+
+    // Initialize health & metrics for each advisor
+    for (const advisor of options.advisors) {
+      this.advisorHealth.set(advisor.slug, createAdvisorHealth())
+      const modelStr = advisor.model
+        ? `${advisor.model.providerID}/${advisor.model.modelID}${advisor.model.variant ? "#" + advisor.model.variant : ""}`
+        : options.defaultModel
+          ? `${options.defaultModel.providerID}/${options.defaultModel.modelID}${options.defaultModel.variant ? "#" + options.defaultModel.variant : ""}`
+          : "no_model"
+      this.advisorMetrics.set(advisor.slug, createAdvisorMetrics(modelStr))
+    }
   }
+
+  // ── Context hook (SPEC §10.5) ──
 
   async onContext(event: {
     sessionID: string
@@ -51,7 +239,8 @@ export class AdvisorRuntime {
   }): Promise<void> {
     const advisorID = this.isAdvisorSession(event.sessionID)
     if (advisorID) {
-      event.system = []
+      // Request isolation: fixed policy system part, no tools, no prior advisories (SPEC §10.3).
+      event.system = [BASE_POLICY]
       event.messages = event.messages.filter((m) => {
         const obj = m as Record<string, unknown>
         const text = typeof obj.text === "string" ? obj.text : ""
@@ -64,23 +253,58 @@ export class AdvisorRuntime {
     const runtime = this.getPrimary(event.sessionID)
     if (!runtime) return
 
-    await this.ensureSessionLocation(runtime)
+    // Capture primary agent/model snapshots from context hook (SPEC §10.5).
+    runtime.primaryAgent = event.agent
+    runtime.primaryModel = event.model
 
-    const fingerprint = fingerprintMessages(event.messages)
-    if (runtime.lastFingerprint.length > 0) {
-      if (!prefixMatches(runtime.lastFingerprint, fingerprint)) {
-        runtime.stepBuffers.clear()
-        runtime.pending = []
-        resetEmissionState(runtime.emission)
-        runtime.desynced = true
+    // The pre-dispatch context hook must never block the primary turn on a
+    // host RPC or an internal error — a hung session.get here would freeze
+    // all input (SPEC §7). Location init and queue drain run detached.
+    try {
+      const fingerprint = fingerprintMessages(event.messages)
+      if (runtime.lastFingerprint.length > 0) {
+        if (!prefixMatches(runtime.lastFingerprint, fingerprint)) {
+          // Transcript shrink/change: clear stale queued deltas and reviewer memory (SPEC §10.5)
+          this.invalidateEpochLocked(runtime)
+          runtime.stepBuffers.clear()
+          runtime.pending = []
+          resetEmissionState(runtime.emission)
+          runtime.desynced = true
+        }
       }
-    }
-    runtime.lastFingerprint = fingerprint
+      runtime.lastFingerprint = fingerprint
 
-    if (runtime.pending.length > 0 && !runtime.processing) {
-      void this.processQueue(runtime)
+      void this.ensureLocationAndDrain(runtime)
+
+      // Sync backlog: if configured, wait for pending reviews when lag crosses threshold (SPEC §11.3).
+      if (this.options.review.syncBacklog !== "off" && runtime.pending.length > 0) {
+        const threshold = this.options.review.syncBacklog as number
+        if (runtime.pending.length >= threshold) {
+          await this.drainSyncBacklog(runtime, event)
+        }
+      }
+    } catch {
+      // Never let the hook throw into the host.
     }
   }
+
+  /**
+   * Detached from the context hook: discover the session location (bounded,
+   * retryable on timeout, cwd fallback on rejection) then drain any pending
+   * reviews. Never throws; never blocks the pre-dispatch hook.
+   */
+  private async ensureLocationAndDrain(rt: PrimaryRuntime): Promise<void> {
+    try {
+      await this.ensureSessionLocation(rt)
+      if (rt.pending.length > 0 && !rt.processing) {
+        void this.processQueue(rt)
+      }
+    } catch {
+      // Swallow — detached path must not surface as an unhandled rejection.
+    }
+  }
+
+  // ── Event stream consumer (SPEC §10.5) ──
 
   async consumeEvents(stream: AsyncIterable<unknown>, signal?: AbortSignal): Promise<void> {
     const iterator = stream[Symbol.asyncIterator]()
@@ -93,15 +317,32 @@ export class AdvisorRuntime {
         if (this.stopped) break
         if (effectiveSignal?.aborted) break
         this.handleEvent(result.value as Record<string, unknown>)
+        // Reset reconnect counter on successful iteration
+        this.reconnectAttempt = 0
       }
     } catch {
+      // Stream disconnect: mark runtimes desynced, attempt reconnect with bounded backoff
       for (const rt of this.primaries.values()) {
         rt.desynced = true
+      }
+      // Reconnect loop with bounded exponential backoff (SPEC §10.5)
+      if (!this.stopped && !effectiveSignal?.aborted && this.reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+        this.reconnectAttempt++
+        const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempt - 1), RECONNECT_MAX_DELAY_MS)
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        // Re-subscribe and consume
+        try {
+          await this.consumeEvents(this.ctx.event.subscribe(), effectiveSignal ?? undefined)
+        } catch {
+          // Double-fault: give up, rely on context hook resync
+        }
       }
     } finally {
       this.eventIterator = null
     }
   }
+
+  // ── Event routing ──
 
   private handleEvent(event: Record<string, unknown>): void {
     const type = event.type as string
@@ -110,42 +351,48 @@ export class AdvisorRuntime {
     const sessionID = event.sessionID as string
     if (!sessionID || this.isAdvisorSession(sessionID)) return
 
+    const rt = this.primaries.get(sessionID)
+    if (!rt) return
+
+    // Skip events for plugin-owned sessions (SPEC §8.1)
+    if (rt.pluginOwned) return
+
     switch (type) {
       case "session.execution.started":
-        this.onExecutionStarted(sessionID)
+        this.onExecutionStarted(rt, sessionID)
         break
       case "session.execution.succeeded":
       case "session.execution.failed":
-        this.onExecutionEnded(sessionID)
+        this.onExecutionEnded(rt, sessionID)
         break
       case "session.execution.interrupted": {
         const reason = event.reason as string
         if (reason === "user") {
-          this.onUserInterrupt(sessionID)
+          this.onUserInterrupt(rt)
         }
         break
       }
       case "session.step.started": {
         const assistantMessageID = event.assistantMessageID as string
-        if (assistantMessageID) this.onStepStarted(sessionID, assistantMessageID)
+        if (assistantMessageID) this.onStepStarted(rt, assistantMessageID)
         break
       }
       case "session.step.ended":
       case "session.step.failed": {
         const assistantMessageID = event.assistantMessageID as string
-        if (assistantMessageID) this.onStepEnded(sessionID, assistantMessageID, type === "session.step.failed")
+        if (assistantMessageID) this.onStepEnded(rt, sessionID, assistantMessageID, type === "session.step.failed")
         break
       }
       case "session.text.ended": {
         const assistantMessageID = event.assistantMessageID as string
         const text = event.text as string
-        if (assistantMessageID) this.onTextEnded(sessionID, assistantMessageID, text)
+        if (assistantMessageID) this.onTextEnded(rt, assistantMessageID, text)
         break
       }
       case "session.reasoning.ended": {
         const assistantMessageID = event.assistantMessageID as string
         const text = event.text as string
-        if (assistantMessageID) this.onReasoningEnded(sessionID, assistantMessageID, text)
+        if (assistantMessageID) this.onReasoningEnded(rt, assistantMessageID, text)
         break
       }
       case "session.tool.called": {
@@ -153,53 +400,78 @@ export class AdvisorRuntime {
         const callID = event.callID as string
         const name = event.name as string
         const input = event.input as Record<string, unknown>
-        if (assistantMessageID && callID) this.onToolCalled(sessionID, assistantMessageID, callID, name, input)
+        if (assistantMessageID && callID) this.onToolCalled(rt, assistantMessageID, callID, name, input)
         break
       }
       case "session.tool.success":
       case "session.tool.failed": {
         const assistantMessageID = event.assistantMessageID as string
         const callID = event.callID as string
-        if (assistantMessageID && callID) this.onToolResult(sessionID, assistantMessageID, callID, type === "session.tool.failed", event)
+        if (assistantMessageID && callID) this.onToolResult(rt, assistantMessageID, callID, type === "session.tool.failed", event)
         break
       }
       case "session.compaction.ended":
       case "session.revert.committed":
-        this.onHistoryRewrite(sessionID)
+        this.onHistoryRewrite(rt)
         break
       case "session.deleted":
         this.primaries.delete(sessionID)
         break
+      case "session.status": {
+        // Track status transitions
+        const status = event.status as string
+        if (status === "idle" || status === "completed") {
+          rt.emission.status = "idle"
+        }
+        break
+      }
     }
   }
 
+  // ── Location (SPEC §10.5) ──
+
   private async ensureSessionLocation(rt: PrimaryRuntime): Promise<void> {
     if (rt.locationInitialized) return
+
+    // Bound the host RPC so a hung session.get can never freeze the primary
+    // dispatch path. On timeout we leave locationInitialized=false so the next
+    // dispatch retries (a slow-but-alive host should not permanently pin the
+    // wrong cwd); on explicit rejection we fall back to cwd and stop retrying.
+    const info = await boundedCall(
+      this.ctx.session.get({ sessionID: rt.sessionID }) as Promise<Record<string, unknown>>,
+      this.rpcTimeoutMs,
+      this.abortSignal,
+    )
+    if (info === undefined) {
+      // Timeout or abort — retry next dispatch.
+      return
+    }
     try {
-      const info = await this.ctx.session.get({ sessionID: rt.sessionID }) as Record<string, unknown>
       const location = (info as Record<string, unknown>)?.location as Record<string, unknown> | undefined
       if (location && typeof (location as Record<string, unknown>).directory === "string") {
-        const loc = location as { directory: string; projectRoot?: string }
+        const loc = location as { directory: string; projectRoot?: string; workspaceID?: string }
         rt.sessionDir = loc.directory
         rt.projectRoot = loc.projectRoot ?? loc.directory
+        if (typeof loc.workspaceID === "string" && loc.workspaceID) {
+          rt.workspaceID = loc.workspaceID
+        }
       }
+      rt.locationInitialized = true
     } catch {
-    } finally {
+      // Malformed shape — fall back to cwd and stop retrying.
       rt.locationInitialized = true
     }
   }
 
-  private onExecutionStarted(sessionID: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  // ── Event handlers ──
+
+  private onExecutionStarted(rt: PrimaryRuntime, _sessionID: string): void {
     rt.emission.status = "running"
     rt.emission.terminalAnswer = false
     rt.emission.userInterrupted = false
   }
 
-  private onExecutionEnded(sessionID: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onExecutionEnded(rt: PrimaryRuntime, _sessionID: string): void {
     rt.emission.status = "idle"
     rt.emission.terminalAnswer = true
     if (rt.pending.length > 0 && !rt.processing) {
@@ -207,15 +479,12 @@ export class AdvisorRuntime {
     }
   }
 
-  private onUserInterrupt(sessionID: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onUserInterrupt(rt: PrimaryRuntime): void {
     rt.emission.userInterrupted = true
+    rt.emission.status = "idle"
   }
 
-  private onStepStarted(sessionID: string, assistantMessageID: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onStepStarted(rt: PrimaryRuntime, assistantMessageID: string): void {
     if (!rt.stepBuffers.has(assistantMessageID)) {
       rt.stepBuffers.set(assistantMessageID, {
         assistantMessageID,
@@ -227,9 +496,7 @@ export class AdvisorRuntime {
     }
   }
 
-  private onStepEnded(sessionID: string, assistantMessageID: string, failed: boolean): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onStepEnded(rt: PrimaryRuntime, sessionID: string, assistantMessageID: string, failed: boolean): void {
     const buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) return
     buffer.state = failed ? "failed" : "terminal"
@@ -239,18 +506,30 @@ export class AdvisorRuntime {
       rt.emission.cooldownRemaining--
     }
 
+    // Track reviewed IDs for cursor management
+    rt.lastReviewedAssistantIDs.add(assistantMessageID)
+
     if (failed) return
 
     const hasContent = buffer.text.length > 0 || buffer.tools.size > 0 || buffer.reasoning.length > 0
     if (!hasContent) return
 
+    // After stream disconnect/history rewrite, next review is labeled resync (SPEC §10.5).
+    const state: ReviewUpdate["state"] = rt.desynced
+      ? "resync"
+      : rt.emission.status === "running"
+        ? "in-progress"
+        : "terminal"
+    if (rt.desynced) rt.desynced = false
+
     const update: ReviewUpdate = {
       sessionID,
       assistantMessageID,
-      transcript: renderTranscript(buffer, this.options.review.maxInputChars, "", { id: "", providerID: "" }),
-      state: rt.emission.status === "running" ? "in-progress" : "terminal",
-      agent: "",
-      model: { id: "", providerID: "" },
+      // Secrets are redacted before dispatch to the reviewer (SPEC §15 / §21).
+      transcript: redactSecrets(renderTranscript(buffer, this.options.review.maxInputChars, rt.primaryAgent, rt.primaryModel)),
+      state,
+      agent: rt.primaryAgent,
+      model: rt.primaryModel,
     }
     rt.pending.push(update)
 
@@ -259,9 +538,7 @@ export class AdvisorRuntime {
     }
   }
 
-  private onTextEnded(sessionID: string, assistantMessageID: string, text: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onTextEnded(rt: PrimaryRuntime, assistantMessageID: string, text: string): void {
     let buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) {
       buffer = { assistantMessageID, text: [], reasoning: [], tools: new Map(), state: "in-progress" }
@@ -272,9 +549,7 @@ export class AdvisorRuntime {
     }
   }
 
-  private onReasoningEnded(sessionID: string, assistantMessageID: string, text: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onReasoningEnded(rt: PrimaryRuntime, assistantMessageID: string, text: string): void {
     let buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) {
       buffer = { assistantMessageID, text: [], reasoning: [], tools: new Map(), state: "in-progress" }
@@ -283,9 +558,7 @@ export class AdvisorRuntime {
     buffer.reasoning.push(text)
   }
 
-  private onToolCalled(sessionID: string, assistantMessageID: string, callID: string, name: string, input: Record<string, unknown>): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onToolCalled(rt: PrimaryRuntime, assistantMessageID: string, callID: string, name: string, input: Record<string, unknown>): void {
     let buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) {
       buffer = { assistantMessageID, text: [], reasoning: [], tools: new Map(), state: "in-progress" }
@@ -294,9 +567,7 @@ export class AdvisorRuntime {
     buffer.tools.set(callID, { name, input: JSON.stringify(input).slice(0, 2000) })
   }
 
-  private onToolResult(sessionID: string, assistantMessageID: string, callID: string, failed: boolean, event: Record<string, unknown>): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, callID: string, failed: boolean, event: Record<string, unknown>): void {
     const buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) return
     const tool = buffer.tools.get(callID)
@@ -314,22 +585,46 @@ export class AdvisorRuntime {
     }
   }
 
-  private onHistoryRewrite(sessionID: string): void {
-    const rt = this.getPrimary(sessionID)
-    if (!rt) return
+  private onHistoryRewrite(rt: PrimaryRuntime): void {
     rt.stepBuffers.clear()
     rt.pending = []
+    rt.lastReviewedAssistantIDs.clear()
+    this.invalidateEpochLocked(rt)
     resetEmissionState(rt.emission)
   }
+
+  // ── Epoch management (SPEC §10.5) ──
+
+  private invalidateEpochLocked(rt: PrimaryRuntime): void {
+    rt.epoch++
+  }
+
+  // ── Queue processing ──
 
   private async processQueue(rt: PrimaryRuntime): Promise<void> {
     if (rt.processing) return
     rt.processing = true
 
+    const startEpoch = rt.epoch
+
     try {
       while (rt.pending.length > 0) {
-        const update = rt.pending.shift()!
-        await this.processUpdate(rt, update)
+        // Epoch check: if the epoch changed while we were processing, stale work is invalid (SPEC §4.1)
+        if (rt.epoch !== startEpoch) break
+
+        // Coalesce pending updates (SPEC §11.1)
+        const coalesced = coalescePending(rt.pending, this.options.review.maxInputChars)
+        if (coalesced.length === 0) break
+
+        // Clear processed updates from pending
+        const processedIDs = new Set(coalesced.flatMap((c) => c.assistantMessageIDs))
+        rt.pending = rt.pending.filter((u) => !processedIDs.has(u.assistantMessageID))
+
+        for (const batch of coalesced) {
+          // Epoch re-check per batch
+          if (rt.epoch !== startEpoch) break
+          await this.processCoalesced(rt, batch)
+        }
       }
     } finally {
       rt.processing = false
@@ -346,58 +641,118 @@ export class AdvisorRuntime {
     }
   }
 
-  private async processUpdate(rt: PrimaryRuntime, update: ReviewUpdate): Promise<void> {
+  private async processCoalesced(rt: PrimaryRuntime, batch: CoalescedUpdate): Promise<void> {
     const activeAdvisors = this.options.advisors.filter((a) => a.enabled)
     if (activeAdvisors.length === 0) return
 
+    // Ensure watchdog cache is loaded
     if (rt.watchdogCache === undefined) {
-      rt.watchdogCache = await discoverWatchdog(rt.projectRoot, rt.sessionDir, this.options.guidance.ompPaths).catch(() => null)
+      if (this.options.guidance.discoverWatchdog) {
+        rt.watchdogCache = await discoverWatchdog(rt.projectRoot, rt.sessionDir, this.options.guidance.ompPaths).catch(() => null)
+      } else {
+        rt.watchdogCache = null
+      }
     }
 
     const sessionIDs = await this.getOrCreateAdvisorSessions(rt)
-
-    const maxParallel = this.options.review.maxParallel
     const signal = this.abortSignal
 
     const runAdvisor = async (advisor: ParsedAdvisor): Promise<EmittedNote | null> => {
       const sessionID = sessionIDs.get(advisor.slug)
       if (!sessionID) return null
 
-      const priorAdvice = rt.emission.seenAdviceOrder.slice(-5)
-      const prompt = buildReviewerPrompt(
-        this.options,
-        advisor,
-        rt.watchdogCache ?? null,
-        priorAdvice,
-        update.transcript,
-        update.state,
-      )
-
-      const response = await runReview(
-        this.ctx,
-        this.options,
-        advisor,
-        sessionID,
-        prompt,
-        this.options.review.timeoutMs,
-        signal ?? undefined,
-      )
-
-      if (!response || response.action !== "advise") return null
-
-      const emitted = checkEmission(rt.emission, advisor.name, response.severity, response.note)
-      if (!emitted) return null
-
-      if (response.evidence) {
-        emitted.evidence = response.evidence
+      // No generation without a fixed model. followPrimary is deferred (SPEC §8.3).
+      const effectiveModel = advisor.model
+        ?? this.options.defaultModel
+        ?? undefined
+      if (!effectiveModel || advisor.followPrimary) {
+        return null
       }
-      return emitted
+
+      const health = this.advisorHealth.get(advisor.slug)
+      const metrics = this.advisorMetrics.get(advisor.slug)
+      if (health?.state === "halted" || health?.state === "disabled") return null
+
+      // Acquire global semaphore slot (SPEC §11.1)
+      const acquired = await acquireSlot(this.globalSemaphore, signal)
+      if (!acquired) return null
+
+      try {
+        // Update health state
+        if (health && health.state !== "running") {
+          transitionHealth(health, "running")
+        }
+
+        const priorAdvice = priorNotesForAdvisor(rt.emission, advisor.name)
+        const prompt = buildReviewerPrompt(
+          this.options,
+          advisor,
+          rt.watchdogCache ?? null,
+          priorAdvice,
+          batch.transcript,
+          batch.state,
+        )
+
+        if (metrics) {
+          recordRequest(metrics, prompt.length)
+          recordQueueDepth(metrics, rt.pending.length)
+        }
+
+        const startTime = performance.now()
+        const response = await runReview(
+          this.ctx,
+          this.options,
+          advisor,
+          sessionID,
+          prompt,
+          this.options.review.timeoutMs,
+          signal ?? undefined,
+        )
+        const latency = performance.now() - startTime
+
+        if (metrics) recordLatency(metrics, latency)
+
+        if (!response) {
+          if (metrics) recordSilence(metrics)
+          if (health) recordSuccess(health)
+          return null
+        }
+
+        if (response.action !== "advise") {
+          if (metrics) recordSilence(metrics)
+          if (health) recordSuccess(health)
+          return null
+        }
+
+        const result = checkEmission(rt.emission, advisor.name, response.severity, response.note, response.evidence)
+        if (!result) {
+          if (metrics) recordSuppressed(metrics)
+          if (health) recordSuccess(health)
+          return null
+        }
+
+        if (metrics) {
+          const deliveryRoute = `${batch.state}:${result.severity}`
+          recordAccepted(metrics, result.note.length + (result.evidence?.length ?? 0), result.severity, deliveryRoute)
+        }
+        if (health) recordSuccess(health)
+        return result
+      } catch {
+        if (health) recordTransientFailure(health)
+        if (metrics) recordRetry(metrics)
+        return null
+      } finally {
+        releaseSlot(this.globalSemaphore)
+      }
     }
 
+    // Run advisors in parallel batches respecting global semaphore
     const notes: EmittedNote[] = []
-    for (let i = 0; i < activeAdvisors.length; i += maxParallel) {
-      const batch = activeAdvisors.slice(i, i + maxParallel)
-      const results = await Promise.all(batch.map(runAdvisor))
+    const fanOutStart = performance.now()
+
+    for (let i = 0; i < activeAdvisors.length; i += this.options.review.maxParallel) {
+      const batchAdvisors = activeAdvisors.slice(i, i + this.options.review.maxParallel)
+      const results = await Promise.all(batchAdvisors.map(runAdvisor))
       for (const r of results) {
         if (r) notes.push(r)
       }
@@ -405,7 +760,8 @@ export class AdvisorRuntime {
 
     if (notes.length === 0) return
 
-    const updateID = `adv_${createHash("sha256").update(update.assistantMessageID + Date.now()).digest("hex").slice(0, 12)}`
+    // Build advisory and deliver
+    const updateID = `adv_${createHash("sha256").update(batch.assistantMessageIDs.join(":") + Date.now()).digest("hex").slice(0, 12)}`
     const body = buildAdvisoryBody(updateID, notes)
     const description = buildAdvisoryDescription(notes)
     const metadata = buildAdvisoryMetadata(updateID, notes)
@@ -417,13 +773,26 @@ export class AdvisorRuntime {
 
     const decision = decideDelivery(rt.emission, maxSeverity, this.options.delivery.wakeOnTerminalBlocker)
 
-    if (shouldArmCooldown(rt.emission, maxSeverity, this.options.delivery.immuneTurns)) {
+    // Preserved/queued notes do not arm cooldown (SPEC §16).
+    if (shouldArmCooldown(decision)) {
       rt.emission.cooldownRemaining = this.options.delivery.immuneTurns
+    }
+
+    // Record synthetic in ledger (SPEC §16)
+    rt.syntheticLedger.push({
+      updateID,
+      sessionID: batch.sessionID,
+      assistantMessageID: batch.assistantMessageIDs[0],
+      notes: notes.map((n) => ({ advisor: n.advisor, severity: n.severity })),
+      timestamp: Date.now(),
+    })
+    while (rt.syntheticLedger.length > MAX_SYNTHETIC_LEDGER) {
+      rt.syntheticLedger.shift()
     }
 
     try {
       await this.ctx.session.synthetic({
-        sessionID: update.sessionID,
+        sessionID: batch.sessionID,
         text: body,
         description,
         metadata,
@@ -432,7 +801,76 @@ export class AdvisorRuntime {
     } catch {
       // Delivery failure is non-fatal — primary continues
     }
+
+    // Emit health notice on transition to quota_exhausted or halted (SPEC §18)
+    this.emitHealthNoticesIfNeeded(batch.sessionID)
   }
+
+  // ── Sync backlog drain (SPEC §11.3) ──
+
+  private async drainSyncBacklog(
+    rt: PrimaryRuntime,
+    hookEvent: {
+      sessionID: string
+      agent: string
+      model: { id: string; providerID: string; variant?: string }
+      system: unknown[]
+      messages: unknown[]
+      tools: Record<string, unknown>
+    },
+  ): Promise<void> {
+    if (rt.processing) return // Already draining
+
+    rt.processing = true
+    const startEpoch = rt.epoch
+
+    try {
+      // Await queue processing with a 30s cap
+      const drainPromise = this.processQueue(rt)
+      const timeout = new Promise<void>((resolve) => setTimeout(resolve, SYNC_BACKLOG_MAX_WAIT_MS))
+      await Promise.race([drainPromise, timeout])
+
+      // Epoch check: abort if state changed during drain
+      if (rt.epoch !== startEpoch) return
+
+      // If results arrived, append advisory to current mutable messages (SPEC §11.3)
+      // The synthetic was already persisted by processQueue; we just need to
+      // make it visible in the current context. The hook's event.messages is
+      // mutable, but we don't need to append synthetics here — they're already
+      // in the session via synthetic() and will be picked up on the next turn.
+    } finally {
+      rt.processing = false
+    }
+  }
+
+  // ── Health notices (SPEC §18) ──
+
+  private async emitHealthNoticesIfNeeded(sessionID: string): Promise<void> {
+    for (const advisor of this.options.advisors) {
+      if (!advisor.enabled) continue
+      const health = this.advisorHealth.get(advisor.slug)
+      if (!health) continue
+      if (health.healthNoticeEmitted) continue
+
+      if (health.state === "quota_exhausted" || health.state === "halted") {
+        health.healthNoticeEmitted = true
+        try {
+          await this.ctx.session.synthetic({
+            sessionID,
+            text: `<advisory source="opencode.advisors" update-id="health_${advisor.slug}" advisor="${advisor.name}" severity="concern" guidance="weigh, don't blindly obey">
+Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due to quota exhaustion" : "halted after repeated failures"}. Review will resume on next reset or reload.
+</advisory>`,
+            description: `Advisor health: ${advisor.name} ${health.state}`,
+            resume: false,
+          })
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+  }
+
+  // ── Advisor session management (SPEC §10.2) ──
 
   private async getOrCreateAdvisorSessions(rt: PrimaryRuntime): Promise<Map<string, string>> {
     if (rt.advisorSessionsCreated) return rt.advisorSessionIDs
@@ -441,33 +879,47 @@ export class AdvisorRuntime {
     for (const advisor of this.options.advisors) {
       if (!advisor.enabled) continue
       if (rt.advisorSessionIDs.has(advisor.slug)) continue
+      // No fixed model (followPrimary deferred / no_model): skip session create
+      if (advisor.followPrimary || (!advisor.model && !this.options.defaultModel)) continue
 
-      const id = deterministicSessionID(rt.sessionDir, undefined, "opencode.advisors", advisor.slug)
+      const id = deterministicSessionID(rt.sessionDir, rt.workspaceID, "opencode.advisors", advisor.slug)
+
+      // Mark as plugin-owned before creation (SPEC §10.2)
+      // This prevents the session from triggering self-review
+      this.advisorSessions.add(id)
+
       let ready = false
-      try {
-        await this.ctx.session.create({
+      // Bound both RPCs so a hung host can't pin the queue's processing flag
+      // forever. On timeout, leave ready=false so a later review retries.
+      const created = await boundedCall(
+        this.ctx.session.create({
           id,
           agent: advisorAgentID(advisor.slug),
           location: { directory: rt.sessionDir },
-        })
+        }) as Promise<unknown>,
+        this.rpcTimeoutMs,
+        this.abortSignal,
+      )
+      if (created !== undefined) {
         ready = true
-      } catch {
-        // Create failed — distinguish "already exists" from a real failure.
-        // Only a confirmed existing session is acceptable; otherwise leave
-        // ready=false so a later review can retry.
-        try {
-          const existing = await this.ctx.session.get({ sessionID: id })
-          if (existing) ready = true
-        } catch {
-          // genuine failure — leave ready = false so a later review can retry
-        }
+      } else {
+        // Create failed or timed out — distinguish "already exists" from a
+        // real failure. Only a confirmed existing session is acceptable;
+        // otherwise leave ready=false so a later review can retry.
+        const existing = await boundedCall(
+          this.ctx.session.get({ sessionID: id }) as Promise<unknown>,
+          this.rpcTimeoutMs,
+          this.abortSignal,
+        )
+        if (existing) ready = true
       }
 
       if (ready) {
         rt.advisorSessionIDs.set(advisor.slug, id)
-        this.advisorSessions.add(id)
       } else {
         allReady = false
+        // Remove from advisorSessions set if creation failed — don't block self-review filtering
+        this.advisorSessions.delete(id)
       }
     }
 
@@ -477,12 +929,16 @@ export class AdvisorRuntime {
     return rt.advisorSessionIDs
   }
 
+  // ── Primary runtime lookup ──
+
   private getPrimary(sessionID: string): PrimaryRuntime | undefined {
     let rt = this.primaries.get(sessionID)
     if (!rt) {
       rt = {
         sessionID,
+        epoch: 0,
         lastFingerprint: [],
+        lastReviewedAssistantIDs: new Set(),
         stepBuffers: new Map(),
         pending: [],
         emission: createEmissionState(),
@@ -491,9 +947,14 @@ export class AdvisorRuntime {
         desynced: false,
         projectRoot: process.cwd(),
         sessionDir: process.cwd(),
+        workspaceID: undefined,
         locationInitialized: false,
         processing: false,
         watchdogCache: undefined,
+        syntheticLedger: [],
+        primaryAgent: "",
+        primaryModel: { id: "", providerID: "" },
+        pluginOwned: false,
       }
       this.primaries.set(sessionID, rt)
     }
@@ -507,6 +968,8 @@ export class AdvisorRuntime {
     return null
   }
 
+  // ── Lifecycle ──
+
   async stopEvents(): Promise<void> {
     this.stopped = true
     if (this.eventIterator) {
@@ -517,7 +980,16 @@ export class AdvisorRuntime {
   async dispose(): Promise<void> {
     this.primaries.clear()
     this.advisorSessions.clear()
+    this.advisorHealth.clear()
+    this.advisorMetrics.clear()
+    // Drain waiters
+    while (this.globalSemaphore.waiters.length > 0) {
+      const w = this.globalSemaphore.waiters.shift()
+      if (w) w()
+    }
   }
+
+  // ── Status reporting (SPEC §19.1 / §19.3) ──
 
   getStatus(sessionID?: string): unknown {
     if (sessionID) {
@@ -526,30 +998,117 @@ export class AdvisorRuntime {
       return {
         sessionID,
         status: rt.emission.status,
+        terminalAnswer: rt.emission.terminalAnswer,
         pending: rt.pending.length,
         desynced: rt.desynced,
         cooldown: rt.emission.cooldownRemaining,
         interrupted: rt.emission.userInterrupted,
+        epoch: rt.epoch,
         advisors: this.options.advisors.map((a) => ({
           name: a.name,
           slug: a.slug,
           enabled: a.enabled,
-          model: a.model ? `${a.model.providerID}/${a.model.modelID}${a.model.variant ? "#" + a.model.variant : ""}` : this.options.defaultModel ? `${this.options.defaultModel.providerID}/${this.options.defaultModel.modelID}${this.options.defaultModel.variant ? "#" + this.options.defaultModel.variant : ""}` : "no_model",
+          model: a.model
+            ? `${a.model.providerID}/${a.model.modelID}${a.model.variant ? "#" + a.model.variant : ""}`
+            : this.options.defaultModel
+              ? `${this.options.defaultModel.providerID}/${this.options.defaultModel.modelID}${this.options.defaultModel.variant ? "#" + this.options.defaultModel.variant : ""}`
+              : "no_model",
           sessionID: rt.advisorSessionIDs.get(a.slug),
+          health: this.advisorHealth.get(a.slug)?.state ?? "disabled",
+          metrics: this.getAdvisorMetricsSummary(a.slug),
         })),
       }
     }
     return {
       primaries: Array.from(this.primaries.keys()),
+      globalSemaphore: {
+        running: this.globalSemaphore.running,
+        maxParallel: this.globalSemaphore.maxParallel,
+        waiters: this.globalSemaphore.waiters.length,
+      },
       advisors: this.options.advisors.map((a) => ({
         name: a.name,
+        slug: a.slug,
         enabled: a.enabled,
+        health: this.advisorHealth.get(a.slug)?.state ?? "disabled",
+        metrics: this.getAdvisorMetricsSummary(a.slug),
       })),
     }
   }
 
+  private getAdvisorMetricsSummary(slug: string): Record<string, unknown> {
+    const m = this.advisorMetrics.get(slug)
+    if (!m) return {}
+    return {
+      requests: m.requests,
+      silentReviews: m.silentReviews,
+      acceptedNotes: m.acceptedNotes,
+      suppressedNotes: m.suppressedNotes,
+      malformedOutputs: m.malformedOutputs,
+      quarantinedNotes: m.quarantinedNotes,
+      estimatedTokens: m.estimatedInputTokens + m.estimatedOutputTokens,
+      timeouts: m.timeouts,
+      retries: m.retries,
+      pauses: m.pauses,
+      halts: m.halts,
+      droppedUpdates: m.droppedUpdates,
+      avgLatencyMs: m.fanOutLatencyMs.length > 0
+        ? Math.round(m.fanOutLatencyMs.reduce((a, b) => a + b, 0) / m.fanOutLatencyMs.length)
+        : 0,
+    }
+  }
+
+  // ── Bounded dump (SPEC §19.3) ──
+
+  getDump(sessionID: string): string {
+    const rt = this.primaries.get(sessionID)
+    if (!rt) return "no-session"
+
+    const dump: AdvisorDump = {
+      sessionID: rt.sessionID,
+      status: rt.emission.status,
+      pending: rt.pending.length,
+      desynced: rt.desynced,
+      cooldown: rt.emission.cooldownRemaining,
+      interrupted: rt.emission.userInterrupted,
+      terminalAnswer: rt.emission.terminalAnswer,
+      epoch: rt.epoch,
+      advisors: this.options.advisors.map((a) => {
+        const m = this.advisorMetrics.get(a.slug)
+        const modelStr = a.model
+          ? `${a.model.providerID}/${a.model.modelID}${a.model.variant ? "#" + a.model.variant : ""}`
+          : this.options.defaultModel
+            ? `${this.options.defaultModel.providerID}/${this.options.defaultModel.modelID}${this.options.defaultModel.variant ? "#" + this.options.defaultModel.variant : ""}`
+            : "no_model"
+        return {
+          name: a.name,
+          slug: a.slug,
+          enabled: a.enabled,
+          model: modelStr,
+          health: this.advisorHealth.get(a.slug)?.state ?? "disabled",
+          metrics: {
+            requests: m?.requests ?? 0,
+            accepted: m?.acceptedNotes ?? 0,
+            suppressed: m?.suppressedNotes ?? 0,
+            dropped: m?.droppedUpdates ?? 0,
+            estimatedTokens: (m?.estimatedInputTokens ?? 0) + (m?.estimatedOutputTokens ?? 0),
+          },
+        }
+      }),
+      recentSynthetics: rt.syntheticLedger.slice(-10).map((s) => ({
+        updateID: s.updateID,
+        advisors: s.notes.map((n) => `${n.advisor}:${n.severity}`),
+        timestamp: s.timestamp,
+      })),
+    }
+
+    return formatDump(dump)
+  }
+
+  // ── Tool-accessible commands (SPEC §19.1) ──
+
   async reviewNow(sessionID: string): Promise<string> {
-    const rt = this.getPrimary(sessionID)
+    const rt = this.primaries.get(sessionID)
     if (!rt) return "no-session"
     if (rt.pending.length === 0) return "no-pending"
     await this.processQueue(rt)
@@ -557,11 +1116,26 @@ export class AdvisorRuntime {
   }
 
   reset(sessionID: string): string {
-    const rt = this.getPrimary(sessionID)
+    const rt = this.primaries.get(sessionID)
     if (!rt) return "no-session"
     rt.stepBuffers.clear()
     rt.pending = []
+    rt.lastReviewedAssistantIDs.clear()
+    rt.syntheticLedger = []
+    this.invalidateEpochLocked(rt)
     resetEmissionState(rt.emission)
     return "reset"
+  }
+
+  // ── Hard interruption reporting ──
+
+  /**
+   * Hard interruption is intentionally unsupported per the spec safety gate
+   * (§8.1 / §28.5). `hardInterruptBlockers` is accepted in config but ignored
+   * at runtime. Synthetic steer redirects a later boundary without cancelling
+   * an in-flight tool. This method exists only to document the stance.
+   */
+  isHardInterruptSupported(): boolean {
+    return false
   }
 }

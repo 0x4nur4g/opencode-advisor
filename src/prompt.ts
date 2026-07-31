@@ -22,6 +22,18 @@ or
 
 Limits: note 1..600 chars, evidence 0..600 chars. "action":"silence" is the only valid no-finding output.`
 
+/**
+ * Assemble the reviewer prompt in SPEC §12 order:
+ *   1. Base policy
+ *   2. Primary context (when supplied)
+ *   3. WATCHDOG guidance
+ *   4. Shared roster instructions (when supplied)
+ *   5. Persona instructions
+ *
+ * All non-policy content is treated as escaped data. Policy blocks are
+ * wrapped in <advisor-policy>; guidance already arrives as escaped
+ * <review-attention> XML from discoverWatchdog.
+ */
 export function buildReviewerPrompt(
   options: ParsedOptions,
   advisor: ParsedAdvisor,
@@ -29,24 +41,50 @@ export function buildReviewerPrompt(
   priorAdvice: string[],
   sessionUpdate: string,
   state: "in-progress" | "terminal" | "resync",
+  primaryContext?: string,
+  sharedInstructions?: string,
 ): string {
   const parts: string[] = []
 
+  // ── 1. Advisor policy: base + shared + persona ──
   const policyParts: string[] = [BASE_POLICY]
-  if (watchdogGuidance) {
-    policyParts.push(watchdogGuidance)
+
+  // 2. Primary context (escaped data, not policy)
+  if (primaryContext && primaryContext.trim()) {
+    policyParts.push(
+      `<primary-context>\n${escapeXml(primaryContext.trim())}\n</primary-context>`,
+    )
   }
+
+  // 4. Shared roster instructions (escaped data, not policy)
+  if (sharedInstructions && sharedInstructions.trim()) {
+    policyParts.push(
+      `<shared-instructions>\n${escapeXml(sharedInstructions.trim())}\n</shared-instructions>`,
+    )
+  }
+
+  // 5. Persona-specific instructions (escaped data, not policy)
   if (advisor.instructions) {
-    policyParts.push(advisor.instructions)
+    policyParts.push(
+      `<persona-instructions>\n${escapeXml(advisor.instructions)}\n</persona-instructions>`,
+    )
   }
 
-  parts.push(`<advisor-policy>\n${escapeXml(policyParts.join("\n\n"))}\n</advisor-policy>`)
+  parts.push(`<advisor-policy>\n${policyParts.join("\n\n")}\n</advisor-policy>`)
 
+  // ── 3. WATCHDOG guidance (already escaped <review-attention> XML) ──
+  if (watchdogGuidance) {
+    parts.push(watchdogGuidance)
+  }
+
+  // ── Prior advice (escaped data) ──
   if (priorAdvice.length > 0) {
     parts.push(`<prior-advice>\n${escapeXml(priorAdvice.join("\n"))}\n</prior-advice>`)
   }
 
-  parts.push(`<session-update state="${state}">\n${sessionUpdate}\n</session-update>`)
+  // ── Session update (escaped data) ──
+  // Transcript is data — escape delimiters so content cannot break the envelope (SPEC §12).
+  parts.push(`<session-update state="${state}">\n${escapeXml(sessionUpdate)}\n</session-update>`)
 
   parts.push("Return exactly one JSON object.")
 
