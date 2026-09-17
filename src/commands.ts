@@ -1,4 +1,4 @@
-import type { PluginContext } from "@opencode-ai/plugin/v2/promise"
+import type { PluginContext } from "./types.js"
 
 /**
  * Register optional prompt-template commands. V2 command transforms are prompt

@@ -1,4 +1,4 @@
-import type { PluginContext } from "@opencode-ai/plugin/v2/promise"
+import type { PluginContext } from "./types.js"
 import type { RuntimePluginContext, ResolvedModel } from "./context.js"
 import { snapshotCatalog } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"

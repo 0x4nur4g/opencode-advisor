@@ -6,13 +6,13 @@ import { randomUUID } from "node:crypto"
 import { parseOptions } from "../src/options.js"
 import { AdvisorRuntime } from "../src/runtime.js"
 import { ctx } from "../src/context.js"
-import { buildReviewerPrompt } from "../src/prompt.js"
+import { buildReviewerPrompt, BASE_POLICY } from "../src/prompt.js"
 import { discoverWatchdog } from "../src/guidance.js"
 import { escapeXml } from "../src/prompt.js"
 import { runReview } from "../src/review.js"
 import { registerAdvisorAgents } from "../src/agents.js"
 import { registerAdvisorTools } from "../src/tools.js"
-import type { RuntimePluginContext } from "../src/context.js"
+import type { RuntimePluginContext, ToolExecuteContext } from "../src/context.js"
 
 function mockCatalog() {
   return {
@@ -385,6 +385,27 @@ describe("discoverWatchdog", () => {
   it("returns null when no files exist", async () => {
     const result = await discoverWatchdog("/nonexistent", "/nonexistent", false)
     expect(result).toBeNull()
+  })
+
+  it("keeps @path lines literal and does not expand imports (MVP)", async () => {
+    const root = await mkdtemp(join("/tmp/opencode", "adv-imp-"))
+    try {
+      const target = join(root, "secret.md")
+      await writeFile(target, "IMPORT_MARKER_secret_target_content\n")
+      await writeFile(
+        join(root, "WATCHDOG.md"),
+        "LITERAL_MARKER_watchdog_top\n@path secret.md\n",
+      )
+      const result = await discoverWatchdog(root, root, false)
+      expect(result).not.toBeNull()
+      expect(result!).toContain("LITERAL_MARKER_watchdog_top")
+      // Literal `@path` text preserved, not stripped.
+      expect(result!).toContain("@path secret.md")
+      // Import expansion must NOT happen in the MVP (Phase 2).
+      expect(result!).not.toContain("IMPORT_MARKER_secret_target_content")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
 
@@ -963,6 +984,126 @@ describe("AdvisorRuntime freeze prevention", () => {
     expect(true).toBe(true)
   })
 
+  it("onContext never throws into the host when event.sessionID getter throws", async () => {
+    // Malformed host events must not reject through the hook into the host —
+    // even the field reads before the internal try (isAdvisorSession) are
+    // contained (SPEC §10.5).
+    const c = mockCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const event: Record<string, unknown> = {
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "m0", role: "user", content: "init" }],
+      tools: {},
+    }
+    Object.defineProperty(event, "sessionID", {
+      get() {
+        throw new Error("spoof-sessionID")
+      },
+    })
+    await runtime.onContext(event as unknown as Parameters<AdvisorRuntime["onContext"]>[0])
+    // Reaching here means the hook resolved rather than rejecting.
+    expect(true).toBe(true)
+  })
+
+  it("onContext never throws into the host when primary agent/model getters throw", async () => {
+    const c = mockCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const event: Record<string, unknown> = {
+      sessionID: "ses_getter_throw",
+      system: [],
+      messages: [{ id: "m0", role: "user", content: "init" }],
+      tools: {},
+    }
+    Object.defineProperty(event, "agent", {
+      get() {
+        throw new Error("spoof-agent")
+      },
+    })
+    Object.defineProperty(event, "model", {
+      get() {
+        throw new Error("spoof-model")
+      },
+    })
+    await runtime.onContext(event as unknown as Parameters<AdvisorRuntime["onContext"]>[0])
+    // Reaching here means the hook resolved rather than rejecting.
+    expect(true).toBe(true)
+  })
+
+  it("onContext never throws into the host on a malformed advisory event (messages undefined)", async () => {
+    // The advisory isolation branch runs before the fingerprint try; a missing
+    // messages array must still not reject into the host (SPEC §10.5).
+    const { deterministicSessionID } = await import("../src/options.js")
+    const advisorID = deterministicSessionID("/project", undefined, "opencode.advisors", "skeptic")
+    const c = mockCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    // Register the advisor session directly (test-only seam) so the event
+    // takes the advisory isolation branch.
+    ;(runtime as unknown as { advisorSessions: Set<string> }).advisorSessions.add(advisorID)
+    // Fail-closed (SPEC §10.3): a non-array `messages` must not leave system
+    // mutated while messages/tools are not — isolation is assigned atomically
+    // after computing the (empty) filtered array.
+    const event = {
+      sessionID: advisorID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: ["legacy system prompt"],
+      messages: undefined as never,
+      tools: { read: {} },
+    } as unknown as Parameters<AdvisorRuntime["onContext"]>[0]
+    await runtime.onContext(event)
+    // Hook resolved (no throw) AND the branch is fail-closed:
+    expect(event.system).toEqual([BASE_POLICY])
+    expect(event.messages).toEqual([])
+    expect(event.tools).toEqual({})
+  })
+
+  it("advisor-branch isolation filters advisory text and applies the real BASE_POLICY", async () => {
+    const { deterministicSessionID } = await import("../src/options.js")
+    const advisorID = deterministicSessionID("/project", undefined, "opencode.advisors", "skeptic")
+    const c = mockCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    ;(runtime as unknown as { advisorSessions: Set<string> }).advisorSessions.add(advisorID)
+    const event = {
+      sessionID: advisorID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: ["legacy system prompt"],
+      messages: [
+        { id: "m1", role: "user", text: '<advisory source="opencode.advisors">earlier advice</advisory>' },
+        { id: "m2", role: "user", text: "genuine user instruction" },
+      ],
+      tools: { read: {} },
+    } as unknown as Parameters<AdvisorRuntime["onContext"]>[0]
+    await runtime.onContext(event)
+    expect(event.system).toEqual([BASE_POLICY])
+    expect(event.messages).toEqual([{ id: "m2", role: "user", text: "genuine user instruction" }])
+    expect(event.tools).toEqual({})
+    // No advisory text survives filtering.
+    expect(JSON.stringify(event.messages)).not.toContain("earlier advice")
+  })
+
   it("a hung session.create does not pin the processing flag forever", async () => {
     const c = mockCtx({
       session: {
@@ -1009,5 +1150,434 @@ describe("AdvisorRuntime freeze prevention", () => {
     await new Promise((r) => setTimeout(r, 200))
     const status = runtime.getStatus(sessionID) as Record<string, unknown>
     expect(status.pending).toBe(0)
+  })
+})
+
+describe("plugin entry shape", () => {
+  it("default export is a literal v2 plugin object", async () => {
+    // The host accepts a literal {id, setup} default export (runtime-verified
+    // beta-18286). Historical note: define() was identity on the old 1.18.x
+    // V1-line plugin package, so no define() wrapper is needed in the server
+    // runtime closure (that devDependency was dropped 2026-09-17; host types
+    // are now the local ambient src/types.ts).
+    const mod = (await import("../src/index")) as { default: { id?: string; setup?: unknown } }
+    expect(mod.default.id).toBe("opencode.advisors")
+    expect(typeof mod.default.setup).toBe("function")
+  })
+})
+
+describe("advisor session location gating", () => {
+  const SETTLE = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await SETTLE(5)
+    }
+  }
+
+  function baseOpts() {
+    return parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+  }
+
+  async function seedPrimaryWith(runtime: AdvisorRuntime, sessionID: string) {
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+  }
+
+  async function* stepStream(sessionID: string, text: string) {
+    yield { type: "session.execution.started", sessionID }
+    yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+    yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text }
+    yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+  }
+
+  it("does not create advisor sessions before session location resolves", async () => {
+    const tmpDir = await mkdtemp(join("/tmp/opencode", "adv-loc-a-"))
+    try {
+      let resolveGet!: (v: Record<string, unknown>) => void
+      const pendingGet = new Promise<Record<string, unknown>>((res) => {
+        resolveGet = res
+      })
+      let getCallCount = 0
+      const createCalls: Array<Record<string, unknown>> = []
+      const c = mockCtx({
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          create: async (input?: Record<string, unknown>) => {
+            createCalls.push(input ?? {})
+            return { id: (input as { id?: string } | undefined)?.id ?? "ses_new" }
+          },
+          get: async () => {
+            getCallCount++
+            return pendingGet
+          },
+          generate: async () => ({ text: '{"action":"silence"}' }),
+          synthetic: async () => {},
+          prompt: async () => ({}),
+          command: async () => ({}),
+          interrupt: async () => {},
+        },
+      } as any)
+      const runtime = new AdvisorRuntime(c, baseOpts())
+      const sessionID = "ses_loc_gate"
+
+      await seedPrimaryWith(runtime, sessionID)
+      await runtime.consumeEvents(stepStream(sessionID, "work"))
+      await SETTLE(30)
+
+      // Location still unresolved: the queue must not have run at all.
+      expect(getCallCount).toBeGreaterThanOrEqual(1)
+      expect(createCalls).toHaveLength(0)
+
+      // Resolve location; next drain must create with the resolved directory.
+      resolveGet({ location: { directory: tmpDir } })
+      await waitFor(() => createCalls.length === 1)
+      const input = createCalls[0] as { id?: string; location?: { directory?: string } }
+      expect(input.location?.directory).toBe(tmpDir)
+      const { deterministicSessionID } = await import("../src/options.js")
+      expect(input.id).toBe(deterministicSessionID(tmpDir, undefined, "opencode.advisors", "skeptic"))
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("falls back to process.cwd() deterministically when session.get rejects", async () => {
+    let getCallCount = 0
+    const createCalls: Array<Record<string, unknown>> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: Record<string, unknown>) => {
+          createCalls.push(input ?? {})
+          return { id: (input as { id?: string } | undefined)?.id ?? "ses_new" }
+        },
+        get: async () => {
+          getCallCount++
+          throw new Error("location lookup failed")
+        },
+        generate: async () => ({ text: '{"action":"silence"}' }),
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const runtime = new AdvisorRuntime(c, baseOpts())
+    const sessionID = "ses_loc_reject"
+
+    await seedPrimaryWith(runtime, sessionID)
+    await runtime.consumeEvents(stepStream(sessionID, "work"))
+    await waitFor(() => createCalls.length === 1)
+
+    // Explicit rejection → deterministic cwd fallback, no retry loop.
+    const input = createCalls[0] as { id?: string; location?: { directory?: string } }
+    expect(input.location?.directory).toBe(process.cwd())
+    const { deterministicSessionID } = await import("../src/options.js")
+    expect(input.id).toBe(deterministicSessionID(process.cwd(), undefined, "opencode.advisors", "skeptic"))
+    expect(getCallCount).toBe(1)
+  })
+
+  it("does not spin on location timeout", async () => {
+    let getCallCount = 0
+    const createCalls: Array<Record<string, unknown>> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: Record<string, unknown>) => {
+          createCalls.push(input ?? {})
+          return { id: (input as { id?: string } | undefined)?.id ?? "ses_new" }
+        },
+        get: async () => {
+          getCallCount++
+          return new Promise(() => {}) // never resolves
+        },
+        generate: async () => ({ text: '{"action":"silence"}' }),
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const runtime = new AdvisorRuntime(c, baseOpts(), undefined, 50)
+    const sessionID = "ses_loc_timeout"
+
+    await seedPrimaryWith(runtime, sessionID)
+    await SETTLE(120) // let the first bounded attempt expire
+    await runtime.consumeEvents(stepStream(sessionID, "work"))
+    await SETTLE(200) // let the gate's bounded attempt expire
+
+    expect(createCalls).toHaveLength(0)
+    const countAfterSteps = getCallCount
+    await SETTLE(150) // extra ticks: no retry spin
+    expect(getCallCount).toBe(countAfterSteps)
+    expect(getCallCount).toBeLessThanOrEqual(3)
+  })
+})
+
+describe("advisor tools session binding", () => {
+  type ToolDef = {
+    description: string
+    jsonSchema: Record<string, unknown>
+    execute: (input: Record<string, unknown>, execCtx: ToolExecuteContext) => Promise<{ structured: Record<string, unknown>; content: Array<{ type: string; text: string }> }>
+  }
+
+  function captureTools() {
+    const registered: Record<string, ToolDef> = {}
+    const transform = async (fn: (t: { add: (name: string, def: ToolDef, opts?: unknown) => void }) => void) => {
+      fn({ add: (name, def) => { registered[name] = def } })
+      return { dispose: async () => {} }
+    }
+    return { registered, transform }
+  }
+
+  function spyRuntime() {
+    const calls: Array<{ fn: string; sessionID?: string }> = []
+    const runtime = {
+      getStatus: (id?: string) => { calls.push({ fn: "getStatus", sessionID: id }); return { id } },
+      reviewNow: async (id?: string) => { calls.push({ fn: "reviewNow", sessionID: id }); return `reviewed:${id}` },
+      reset: (id?: string) => { calls.push({ fn: "reset", sessionID: id }); return `reset:${id}` },
+    }
+    return { calls, runtime: runtime as unknown as AdvisorRuntime }
+  }
+
+  const execCtxFor = (sessionID?: string) =>
+    ({ sessionID: sessionID ?? "ses_caller", agent: "default", assistantMessageID: "m1", toolCallID: "t1" }) as ToolExecuteContext
+
+  it("schemas do not expose sessionID and execute binds to execCtx.sessionID", async () => {
+    const { registered, transform } = captureTools()
+    const c = mockCtx({
+      tool: {
+        transform,
+        hook: async () => ({ dispose: async () => {} }),
+      },
+    } as any)
+    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
+    const { calls, runtime } = spyRuntime()
+    await registerAdvisorTools(c, runtime, (id) => ({ dumpOf: id }))
+    for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
+      expect(registered[name]).toBeDefined()
+      expect((registered[name].jsonSchema.properties as Record<string, unknown>).sessionID).toBeUndefined()
+    }
+
+    // advisor_status
+    const statusRes = await registered["advisor_status"].execute({ sessionID: "ses_foreign" }, execCtxFor())
+    expect(calls[0]).toEqual({ fn: "getStatus", sessionID: "ses_caller" })
+    expect((statusRes.structured as { status: { id?: string } }).status).toEqual({ id: "ses_caller" })
+
+    // advisor_review_now
+    const reviewRes = await registered["advisor_review_now"].execute({ sessionID: "ses_foreign" }, execCtxFor())
+    expect(calls[1]).toEqual({ fn: "reviewNow", sessionID: "ses_caller" })
+    expect(reviewRes.content[0].text).toBe("reviewed:ses_caller")
+
+    // advisor_reset
+    const resetRes = await registered["advisor_reset"].execute({ sessionID: "ses_foreign" }, execCtxFor())
+    expect(calls[2]).toEqual({ fn: "reset", sessionID: "ses_caller" })
+    expect(resetRes.content[0].text).toBe("reset:ses_caller")
+
+    // advisor_dump (raw param still accepted)
+    const dumpRes = await registered["advisor_dump"].execute({ raw: true }, execCtxFor())
+    expect((dumpRes.structured as { dump: { dumpOf?: string } }).dump).toEqual({ dumpOf: "ses_caller" })
+  })
+
+  it("returns no-session-context when execCtx.sessionID is missing or empty", async () => {
+    const { registered, transform } = captureTools()
+    const c = mockCtx({
+      tool: { transform, hook: async () => ({ dispose: async () => {} }) },
+    } as any)
+    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
+    const { calls, runtime } = spyRuntime()
+    await registerAdvisorTools(c, runtime, (id) => ({ dumpOf: id }))
+
+    for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
+      const empty = await registered[name].execute({}, execCtxFor(""))
+      expect(empty.structured).toEqual({ error: "no-session-context" })
+      const absent = await registered[name].execute({}, undefined as unknown as ToolExecuteContext)
+      expect(absent.structured).toEqual({ error: "no-session-context" })
+      expect(absent.content[0].text).toContain(name)
+    }
+    expect(calls.length).toBe(0)
+  })
+})
+
+describe("dispatch-path secret redaction", () => {
+  it("redacts secrets in pending transcripts while location is unresolved", async () => {
+    let getCallCount = 0
+    const createCalls: Array<Record<string, unknown>> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: Record<string, unknown>) => {
+          createCalls.push(input ?? {})
+          return { id: (input as { id?: string } | undefined)?.id ?? "ses_new" }
+        },
+        get: async () => {
+          getCallCount++
+          return new Promise(() => {}) // never resolves
+        },
+        generate: async () => ({ text: '{"action":"silence"}' }),
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts, undefined, 50)
+    const sessionID = "ses_redact"
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+    await new Promise((r) => setTimeout(r, 120))
+
+    const RAW_KEY = "sk-proj-abcdefghijklmnopqrstuvwxyz123"
+    async function* stream() {
+      yield { type: "session.execution.started", sessionID }
+      yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: `checked token ${RAW_KEY}` }
+      yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    // Location unresolved → queue gated → pending preserved, nothing dispatched.
+    expect(createCalls).toHaveLength(0)
+    const status = runtime.getStatus(sessionID) as Record<string, unknown>
+    expect(status.pending).toBe(1)
+
+    const rt = (runtime as unknown as { primaries: Map<string, { pending: Array<{ transcript: string }> }> })
+      .primaries.get(sessionID)!
+    expect(rt.pending[0].transcript).toContain("[REDACTED]")
+    expect(rt.pending[0].transcript).not.toContain(RAW_KEY)
+    expect(getCallCount).toBeGreaterThanOrEqual(1)
+  })
+
+  it("dispatched reviewer prompt contains no raw secret from reviewed step content (transcript path)", async () => {
+    const generateCalls: { sessionID: string; prompt: string }[] = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_redact_dispatch"
+
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+
+    const RAW_KEY = "sk-DISPATCHFAKEKEY1234567890abcd"
+    async function* stream() {
+      yield { type: "session.execution.started", sessionID }
+      yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: `checked token ${RAW_KEY}` }
+      yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    expect(generateCalls.length).toBe(1)
+    // The full reviewer prompt dispatched to the provider has the secret redacted.
+    expect(generateCalls[0].prompt).toContain("[REDACTED]")
+    expect(generateCalls[0].prompt).not.toContain(RAW_KEY)
+  })
+
+  it("dispatched reviewer prompt redacts secrets seeded in the WATCHDOG guidance", async () => {
+    const generateCalls: { sessionID: string; prompt: string }[] = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_redact_guidance"
+
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+
+    // Seed the watchdog cache via the test-only private-access seam so the
+    // dispatched guidance carries a secret that must be redacted before
+    // provider dispatch (SPEC §15/§21).
+    const RAW_GUIDE_KEY = "sk-GUIDEFAKEKEY9876543210zyxwvu"
+    const rt = (runtime as unknown as { primaries: Map<string, { watchdogCache: string | null | undefined }> })
+      .primaries.get(sessionID)!
+    rt.watchdogCache =
+      `<review-attention source="WATCHDOG.md">\nreview carefully: ${RAW_GUIDE_KEY}\n</review-attention>`
+
+    async function* stream() {
+      yield { type: "session.execution.started", sessionID }
+      yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: "clean work" }
+      yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    expect(generateCalls.length).toBe(1)
+    // Guidance reached the prompt (structure intact) but with the key redacted.
+    expect(generateCalls[0].prompt).toContain("<review-attention")
+    expect(generateCalls[0].prompt).toContain("[REDACTED]")
+    expect(generateCalls[0].prompt).not.toContain(RAW_GUIDE_KEY)
   })
 })

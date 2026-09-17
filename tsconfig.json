@@ -7,8 +7,9 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "types": ["node", "bun-types"]
   },
-  "include": ["src", "test"]
+  "include": ["index.ts", "src", "test"]
 }

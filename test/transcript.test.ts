@@ -96,6 +96,45 @@ describe("redactSecrets", () => {
   })
 })
 
+describe("redactSecrets — extended formats (A4)", () => {
+  const POSITIVE: Array<[string, string]> = [
+    ["PEM private key (RSA)", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7d8sensitivebodybytes\n-----END RSA PRIVATE KEY-----"],
+    ["GitHub fine-grained PAT", "pat github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"],
+    ["OpenAI/Anthropic sk- key", "key sk-proj-abcdefghijklmnopqrstuvwxyz"],
+    ["AWS access key ID", "id AKIAIOSFODNN7EXAMPLE"],
+    ["Slack token", "slack xoxb-123456789012-abcdefghij"],
+    ["cookie header value", "set-cookie: sessionid=abc123; HttpOnly"],
+    ["URL userinfo", "https://alice:s3cr3tpass@internal.example.com/x"],
+    ["existing-pattern sanity (ghp_)", "token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"],
+  ]
+
+  it.each(POSITIVE)("redacts %s", (_label, input) => {
+    const out = redactSecrets(input)
+    expect(out).toContain("[REDACTED]")
+    expect(out).not.toBe(input)
+  })
+
+  it("redacts the full PEM block, not just a fragment", () => {
+    const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7d8body\n-----END RSA PRIVATE KEY-----\ntrailing"
+    const out = redactSecrets(pem)
+    expect(out).not.toContain("-----BEGIN")
+    expect(out).not.toContain("MIIEpAIBAAKCAQEA7d8body")
+  })
+
+  const FALSE_POSITIVE: Array<[string, string]> = [
+    ["task id with digits/hyphens", "task-1234567890123456789012345"],
+    ["plain https URL", "https://example.com/path"],
+    ["bare email", "user@example.com"],
+    ["public key block", "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----"],
+    ["prose with the word cookie but no colon", "we discussed cookie handling at length today"],
+    ["short sk- fragment under min length", "run sk-1 then sk-abc"],
+  ]
+
+  it.each(FALSE_POSITIVE)("leaves %s unchanged", (_label, input) => {
+    expect(redactSecrets(input)).toBe(input)
+  })
+})
+
 describe("stripControlChars", () => {
   it("strips control characters except newline/tab", () => {
     expect(stripControlChars("hello\x00world")).toBe("helloworld")

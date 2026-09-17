@@ -147,6 +147,12 @@ export default define(plugin)
 ```
 where `plugin` is an object with `id` and `setup`. Without `define()`, the loader sees a plain object and rejects it. Without `setup`, the loader rejects it. A `server()` error instead indicates that the generic file-plugin loader was used.
 
+> **Addendum (2026-09-11):** the statement above is stale. A literal
+> `export default { id, setup }` object — no `define()`, no `@opencode-ai/*`
+> runtime import — is runtime-verified to register/activate on current betas
+> (see parent-tree doc `opencode-v2-plugin-raw-object-export.md`;
+> `define()` is identity in pinned 1.18.4). This plugin now ships that literal form.
+
 ### 9. Keep a known-good `opencode.json` backup
 
 The backup `opencode.json.bak` was critical for diagnosing this incident - it showed the `plugins` key that caused the registry crash. Always keep a backup before editing plugin config:

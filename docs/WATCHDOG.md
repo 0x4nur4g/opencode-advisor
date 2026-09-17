@@ -102,23 +102,18 @@ lifecycle and verified permission behavior (SPEC section 4.4).
 
 ## @path Imports
 
-Instruction fields (both shared and per-advisor) support `@path` imports:
+**NOT expanded in the MVP (Phase 2).** SPEC §9: the MVP omits `@path`
+imports and YAML roster parsing.
 
-```yaml
-instructions: |
-  @path/to/shared-policy.md
-  Additional instructions here...
-```
-
-- Lines matching `@path/to/file` at the start of a line (with optional
-  leading whitespace) are treated as file references relative to the
-  importing file's directory.
-- `@import` is also supported as an alias.
-- **Containment**: project imports that resolve outside the project
-  root are skipped with a diagnostic; global imports are contained to their config directory.
-- **Cycle detection**: the same file cannot be imported twice.
-- **Depth limit**: maximum 8 levels of nested imports.
-- **Size limit**: each imported file and the aggregate imported text per roster file are capped at 256 KB.
+- Lines matching `@path/to/file` (or the `@import` alias) at the start of a
+  line are **kept as literal text** inside the escaped
+  `<review-attention>` block. They are never resolved against the
+  filesystem, never read, and never stripped.
+- No containment, cycle-detection, depth, or size guarantees apply to
+  imports because no import resolution happens in the MVP.
+- Phase 2 will add import expansion together with the containment, realpath,
+  cycle, depth, and aggregate-size guarantees described here. Do not rely on
+  `@path` references reaching reviewer models in the MVP.
 
 ## Canonical Example
 
@@ -179,12 +174,15 @@ This produces `unsupportedTools: ["read", "write", "bash", "edit"]` on the
 ## Privacy & Security
 
 - `WATCHDOG.yml` files are read locally and are not uploaded as files.
-- Instruction text (including `@path` imported content) is included in the
-  reviewer prompt and therefore sent to the advisor model provider.
+- Instruction text from WATCHDOG.md files is included in the
+  reviewer prompt and therefore sent to the advisor model provider. In the
+  MVP it is also redacted for secret-like patterns before provider dispatch
+  (SPEC §15/§21).
 - Tool grants are **not applied** in this release. The reviewer has no
   workspace tool access.
-- Project-scoped discovery and imports reject lexical and symlink escapes outside the project root, including
-  `@path` imports.
+- WATCHDOG.md discovery never walks outside the project root toward the
+  session directory. `@path`/`@import` lines are **not** resolved or read in
+  the MVP, so no import path can escape anything.
 - OMP paths are **opt-in only** (`guidance.ompPaths: true`). The default is
   `false` to avoid activating another tool's private config.
 

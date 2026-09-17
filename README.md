@@ -4,18 +4,14 @@ Native OpenCode V2 advisor/watchdog plugin. Attaches passive reviewer personas t
 
 ## Install
 
-```bash
-bun install
-bun run build        # produces dist/index.js
-```
-
-Add to your OpenCode config (`~/.config/opencode/config.json`):
+**Git (recommended):**
 
 ```jsonc
+// ~/.config/opencode/opencode.json (or project opencode.json)
 {
   "plugins": [
     {
-      "package": "/path/to/opencode-advisors-v2",
+      "package": "github:0x4nur4g/opencode-advisors-v2",
       "options": {
         "enabled": true,
         "defaultModel": "anthropic/claude-sonnet-4-5#medium",
@@ -28,7 +24,21 @@ Add to your OpenCode config (`~/.config/opencode/config.json`):
 }
 ```
 
-The plugin is **disabled unless `enabled: true`** is set. There is no implicit activation from `~/.config/opencode/advisors.json`.
+Works on any machine with git access once the repository is pushed; pin a commit with `github:0x4nur4g/opencode-advisors-v2#<commit>`.
+
+**Local checkout:**
+
+```bash
+bun install          # dev dependencies only
+```
+
+```jsonc
+{ "package": "/path/to/opencode-advisors-v2" }
+```
+
+The plugin ships a TypeScript source entry (`exports` → `src/index.ts`) and loads without a build step; `bun run build` remains available as optional local tooling.
+
+The plugin is **disabled unless `enabled: true`** is set. There is no implicit activation from a sidecar config file.
 
 ## Configuration
 
@@ -49,7 +59,7 @@ Out-of-range values are rejected with a path-specific error, not silently clampe
 ## Build
 
 ```bash
-bun run build    # dist/index.js + dist/tui/index.js
+bun run build    # optional local tooling: dist/index.js
 bun run typecheck
 bun test
 ```
@@ -58,12 +68,10 @@ bun test
 
 ```ts
 import { parseOptions, resolveEffectiveModel } from "opencode-advisors-v2"
-import { tui } from "opencode-advisors-v2/tui"
 ```
 
 - `parseOptions(raw)` — strict validation; throws on unknown keys, out-of-range values, malformed model refs
 - `resolveEffectiveModel(advisor, defaultModel?)` — returns `{ ref?, provenance }` where provenance is `"persona-override" | "advisor-default" | "follow-primary" | "no-model"`
-- `opencode-advisors-v2/tui` — optional TUI companion (slash commands, status route, availability indicator)
 
 ### Deferred
 

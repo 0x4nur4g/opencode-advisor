@@ -4,11 +4,8 @@ import { homedir } from "node:os"
 import { join, resolve, dirname as pathDirname } from "node:path"
 import { escapeXml } from "./prompt.js"
 
-/** Maximum file size for WATCHDOG.md and @path imports (256 KB). */
+/** Maximum file size for WATCHDOG.md files (256 KB). */
 const MAX_FILE_SIZE = 256 * 1024
-
-/** Maximum recursion depth for @path imports. */
-const MAX_IMPORT_DEPTH = 8
 
 /**
  * Discover WATCHDOG.md files broad-to-specific:
@@ -16,9 +13,11 @@ const MAX_IMPORT_DEPTH = 8
  *   2. From project root → session directory (descending)
  *   3. Optionally OMP paths (~/.config/omp/WATCHDOG.md)
  *
- * Bounds file size, supports @path imports with cycle/depth protection,
- * handles sessionDir outside project root safely, and only reads OMP
- * paths when ompPaths is true.
+ * MVP (SPEC §9): `@path`/`@import` lines are NOT expanded — they remain
+ * literal text in the returned guidance (expansion is Phase 2, where it
+ * needs containment, realpath, and aggregate-budget guarantees). Bounds
+ * file size, handles sessionDir outside project root safely, and only
+ * reads OMP paths when ompPaths is true.
  */
 export async function discoverWatchdog(
   projectRoot: string,
@@ -70,7 +69,6 @@ export async function discoverWatchdog(
 
   const blocks: string[] = []
   const seen = new Set<string>()
-  const importDepth = 0
 
   for (const p of paths) {
     const norm = resolve(p)
@@ -86,70 +84,12 @@ export async function discoverWatchdog(
     blocks.push(
       `<review-attention source="${escapeXml(rel)}">\n${escapeXml(content.trim())}\n</review-attention>`,
     )
-
-    // Process @path imports within this file (SPEC §9: deferred to phase 2,
-    // but implemented here for completeness with cycle/depth protection).
-    const imported = await resolveImports(
-      content,
-      norm,
-      seen,
-      importDepth + 1,
-      homedir(),
-    )
-    blocks.push(...imported)
+    // `@path`/`@import` lines are deliberately NOT expanded (SPEC §9 MVP):
+    // they stay as literal text inside the escaped block. Expansion is Phase 2.
   }
 
   if (blocks.length === 0) return null
   return blocks.join("\n\n")
-}
-
-// ── @path import resolution ───────────────────────────────────────────────
-
-/**
- * Resolve @path imports from WATCHDOG.md content. Lines matching
- * `@path/to/file.md` (at start of line, optional whitespace) are treated
- * as file references relative to the importing file's directory.
- * Cycle protection via seen set, depth limit via MAX_IMPORT_DEPTH.
- */
-async function resolveImports(
-  content: string,
-  importingFile: string,
-  seen: Set<string>,
-  depth: number,
-  home: string,
-): Promise<string[]> {
-  if (depth > MAX_IMPORT_DEPTH) return []
-
-  const baseDir = pathDirname(importingFile)
-  const results: string[] = []
-  const lines = content.split("\n")
-
-  for (const line of lines) {
-    const match = line.match(/^\s*@(path|import)\s+(\S+)/)
-    if (!match) continue
-
-    const rawPath = match[2].trim()
-    // Resolve relative to the importing file's directory.
-    const resolved = resolve(baseDir, rawPath)
-    if (seen.has(resolved)) continue
-    seen.add(resolved)
-
-    const imported = await readFileIfBounded(resolved)
-    if (imported === null) continue
-
-    const rel = resolved.startsWith(home)
-      ? resolved.replace(home, "~")
-      : resolved
-    results.push(
-      `<review-attention source="${escapeXml(rel)}">\n${escapeXml(imported.trim())}\n</review-attention>`,
-    )
-
-    // Recurse into nested @path imports.
-    const nested = await resolveImports(imported, resolved, seen, depth + 1, home)
-    results.push(...nested)
-  }
-
-  return results
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────

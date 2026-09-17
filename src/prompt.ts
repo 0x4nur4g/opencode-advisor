@@ -1,4 +1,5 @@
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
+import { redactSecrets } from "./transcript.js"
 
 const BASE_POLICY = `You are a passive code reviewer attached to an OpenCode session. You observe completed work by a primary AI agent and emit at most one concise note per update.
 
@@ -74,7 +75,10 @@ export function buildReviewerPrompt(
 
   // ── 3. WATCHDOG guidance (already escaped <review-attention> XML) ──
   if (watchdogGuidance) {
-    parts.push(watchdogGuidance)
+    // Secrets redacted before provider dispatch (SPEC §15/§21) — guidance
+    // comes from local WATCHDOG.md files and must not leak credentials
+    // into the reviewer model's request.
+    parts.push(redactSecrets(watchdogGuidance))
   }
 
   // ── Prior advice (escaped data) ──

@@ -1,5 +1,4 @@
-import { define } from "@opencode-ai/plugin/v2/promise"
-import type { PluginContext, Plugin } from "@opencode-ai/plugin/v2/promise"
+import type { PluginContext, Plugin } from "./types.js"
 import { ctx, snapshotCatalog } from "./context.js"
 import type { RuntimePluginContext } from "./context.js"
 import { parseOptions } from "./options.js"
@@ -139,7 +138,7 @@ async function cleanup(
   try { controller.abort() } catch { /* already aborted */ }
 }
 
-export default define(plugin)
+export default plugin
 
 export { parseOptions } from "./options.js"
 export type { ParsedOptions } from "./options.js"

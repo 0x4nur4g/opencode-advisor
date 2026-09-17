@@ -1,5 +1,7 @@
 import { describe, it, expect } from "bun:test"
 import { parseResponse } from "../src/review.js"
+import { parseOptions } from "../src/options.js"
+import { buildReviewerPrompt } from "../src/prompt.js"
 
 describe("parseResponse", () => {
   it("parses silence", () => {
@@ -49,5 +51,22 @@ describe("parseResponse", () => {
   it("handles empty text", () => {
     expect(parseResponse("")).toBeNull()
     expect(parseResponse("   ")).toBeNull()
+  })
+})
+
+describe("buildReviewerPrompt secret redaction (A4b)", () => {
+  it("redacts secrets in watchdog guidance before provider dispatch", () => {
+    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
+    const advisor = opts.advisors[0]
+    const RAW = "sk-GUIDEFAKEKEY1234567890abcdef"
+    const guidance = `<review-attention source="WATCHDOG.md">\napi key: ${RAW}\n</review-attention>`
+    const prompt = buildReviewerPrompt(opts, advisor, guidance, [], "transcript", "terminal")
+    expect(prompt).toContain("[REDACTED]")
+    expect(prompt).not.toContain(RAW)
+    // XML structure intact.
+    expect(prompt).toContain('<review-attention source="WATCHDOG.md">')
+    expect(prompt).toContain("</review-attention>")
+    expect(prompt).toContain("<advisor-policy>")
+    expect(prompt).toContain("</advisor-policy>")
   })
 })

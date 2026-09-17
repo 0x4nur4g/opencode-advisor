@@ -253,12 +253,12 @@ function requireBool(val: unknown, path: string): boolean {
  *
  * - Rejects unknown keys at every nesting level with a path-specific error.
  * - Rejects out-of-range numeric values rather than silently clamping.
- * - Does NOT load `~/.config/opencode/advisors.json` — the plugin is
- *   disabled unless `enabled: true` is present in the OpenCode config.
+ * - Does NOT load a sidecar config file — the plugin is disabled unless
+ *   `enabled: true` is present in the OpenCode config.
  */
 export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOptions {
   // SPEC §8.2: disabled unless enabled: true.
-  // No implicit activation from ~/.config/opencode/advisors.json.
+  // No implicit activation from a sidecar config file.
   const options = raw as Record<string, unknown>
 
   const err = checkKeys(options, KNOWN_KEYS, "options")

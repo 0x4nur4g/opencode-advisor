@@ -119,6 +119,22 @@ export function redactSecrets(text: string): string {
   result = result.replace(/(?:token|secret|apikey)\s*[:=]\s*[A-Za-z0-9+/=_-]{20,}/gi, "[REDACTED]")
   // Common env var patterns: KEY=value where value is a hex string
   result = result.replace(/([A-Z_][A-Z0-9_]*_(?:KEY|SECRET|TOKEN|PASS))\s*=\s*[^\s]{8,}/gi, "[REDACTED]")
+  // PEM private keys — whole block, any key type (RSA/EC/OPENSSH/...).
+  // Requires PRIVATE KEY, so PUBLIC KEY blocks are left untouched.
+  result = result.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED]")
+  // GitHub fine-grained PATs (github_pat_ prefix).
+  result = result.replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
+  // OpenAI/Anthropic keys (sk-... including sk-ant-...). The \b guard keeps
+  // hyphenated words like "task-1234567890123456789012345" out.
+  result = result.replace(/\bsk-[A-Za-z0-9_-]{20,}/g, "[REDACTED]")
+  // AWS access key IDs (AKIA + 16 uppercase alphanumerics).
+  result = result.replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
+  // Slack tokens (xoxb/xoxp/xoxa/xoxr/xoxs prefixes).
+  result = result.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, "[REDACTED]")
+  // Cookie header values (whole value after "cookie:" / "set-cookie:").
+  result = result.replace(/((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1[REDACTED]")
+  // URL userinfo (scheme://user:pass@) — credentials replaced, URL kept.
+  result = result.replace(/(\b[a-z][a-z0-9+.-]{1,10}:\/\/)([^\/\s@:]{1,64}):([^\/\s@]{1,128})@/gi, "$1[REDACTED]@")
   return result
 }
 

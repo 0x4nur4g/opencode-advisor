@@ -2,11 +2,25 @@ import type { RuntimePluginContext, ToolExecuteContext } from "./context.js"
 import type { AdvisorRuntime } from "./runtime.js"
 
 /**
- * Register plugin tools. Each tool defaults sessionID from the tool execution
- * context when the caller does not provide one (SPEC §19.1).
+ * Register plugin tools. Each tool binds to the tool execution context's
+ * sessionID (`execCtx.sessionID`) — no sessionID input is exposed in the
+ * jsonSchema (SPEC §19.1). Tools invoked without a bound session return
+ * `{ error: "no-session-context" }` and never reach the runtime.
  *
  * Tools expose bounded structured results — no unbounded diagnostic dumps.
  */
+
+/** Structured result for a tool invoked with no bound execution session. */
+function noSessionContext(toolName: string): {
+  structured: { error: string }
+  content: Array<{ type: string; text: string }>
+} {
+  return {
+    structured: { error: "no-session-context" },
+    content: [{ type: "text", text: `${toolName}: no session context available` }],
+  }
+}
+
 export async function registerAdvisorTools(
   ctx: RuntimePluginContext,
   runtime: AdvisorRuntime,
@@ -18,13 +32,12 @@ export async function registerAdvisorTools(
       description: "Show advisor status: active advisors, models, health, queue depth",
       jsonSchema: {
         type: "object",
-        properties: {
-          sessionID: { type: "string", description: "Session ID (defaults to current)" },
-        },
+        properties: {},
         additionalProperties: false,
       },
-      execute: async (input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
-        const sessionID = (typeof input.sessionID === "string" ? input.sessionID : undefined) ?? execCtx.sessionID
+      execute: async (_input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
+        const sessionID = execCtx?.sessionID
+        if (!sessionID) return noSessionContext("advisor_status")
         const status = runtime.getStatus(sessionID)
         return {
           structured: { status },
@@ -37,13 +50,12 @@ export async function registerAdvisorTools(
       description: "Trigger an immediate advisor review of pending updates",
       jsonSchema: {
         type: "object",
-        properties: {
-          sessionID: { type: "string", description: "Session ID to review (defaults to current)" },
-        },
+        properties: {},
         additionalProperties: false,
       },
-      execute: async (input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
-        const sessionID = (typeof input.sessionID === "string" ? input.sessionID : undefined) ?? execCtx.sessionID
+      execute: async (_input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
+        const sessionID = execCtx?.sessionID
+        if (!sessionID) return noSessionContext("advisor_review_now")
         const result = await runtime.reviewNow(sessionID)
         return {
           structured: { result },
@@ -56,13 +68,12 @@ export async function registerAdvisorTools(
       description: "Reset advisor state for a session: clear buffers, queue, dedupe, cooldown",
       jsonSchema: {
         type: "object",
-        properties: {
-          sessionID: { type: "string", description: "Session ID to reset (defaults to current)" },
-        },
+        properties: {},
         additionalProperties: false,
       },
-      execute: async (input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
-        const sessionID = (typeof input.sessionID === "string" ? input.sessionID : undefined) ?? execCtx.sessionID
+      execute: async (_input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
+        const sessionID = execCtx?.sessionID
+        if (!sessionID) return noSessionContext("advisor_reset")
         const result = runtime.reset(sessionID)
         return {
           structured: { result },
@@ -76,13 +87,13 @@ export async function registerAdvisorTools(
       jsonSchema: {
         type: "object",
         properties: {
-          sessionID: { type: "string", description: "Session ID to dump (defaults to current)" },
           raw: { type: "boolean", description: "Include raw diagnostic data (default: false)" },
         },
         additionalProperties: false,
       },
       execute: async (input: Record<string, unknown>, execCtx: ToolExecuteContext) => {
-        const sessionID = (typeof input.sessionID === "string" ? input.sessionID : undefined) ?? execCtx.sessionID
+        const sessionID = execCtx?.sessionID
+        if (!sessionID) return noSessionContext("advisor_dump")
         const raw = input.raw === true
         const dump = getDump(sessionID, raw)
         return {

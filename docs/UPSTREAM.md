@@ -141,54 +141,6 @@ internally. The plugin transform just needs to expose the field.
 
 ---
 
-## 4. Custom Message Rendering Slot
-
-**Current gap:** No per-message renderer slot exists in the TUI plugin API.
-Advisor advice is rendered as standard synthetic Notice cards, not as
-distinct severity-aware transcript cards like OMP's.
-
-**Proposed API:**
-
-```ts
-// TUI plugin slot for custom message rendering
-type TuiHostSlotMap = {
-  // ... existing slots ...
-  session_message: {
-    session_id: string
-    message_id: string
-    message: Message
-    parts: Part[]
-    metadata?: Record<string, unknown>
-  }
-}
-
-// Plugin registers a renderer keyed by synthetic metadata or message type
-api.slots.register({
-  name: "session_message",
-  mode: "replace",  // replace default rendering for matching messages
-  render: (props) => {
-    if (props.metadata?.source === "opencode.advisors") {
-      return <AdvisorCard message={props.message} metadata={props.metadata} />
-    }
-    return null  // fall through to default renderer
-  },
-})
-```
-
-**Impact on advisor plugin:**
-- Distinct severity-aware transcript card with color, rail, and persona attribution
-- Collapse after N notes (like OMP)
-- Native rendering instead of XML-in-Notice
-- Better visual distinction from user/assistant messages
-- Retains model visibility (the XML body is still in the model context)
-
-**Implementation note:** The TUI renderer at
-`packages/tui/src/routes/session/index.tsx` renders messages individually.
-Adding a slot at the message level would allow plugins to override
-rendering for specific message types.
-
----
-
 ## 5. Stable Hook Naming
 
 **Current gap:** The V2 plugin guide calls the mutable pre-dispatch hook
@@ -213,37 +165,6 @@ Update the docs to match the package.
 
 ---
 
-## 6. Config Write/Apply API
-
-**Current gap:** No safe config write API exists in the TUI plugin context.
-The model selector can return canonical values but cannot persist them.
-Users must manually edit their config file.
-
-**Proposed API:**
-
-```ts
-// TUI plugin API: in-memory config overlay for the session
-api.tuiConfig.setPluginOption(key: string, value: unknown): void
-api.tuiConfig.getPluginOption(key: string): unknown
-api.tuiConfig.save(): Promise<void>  // persist to config file
-
-// Or: server plugin API for config mutation
-ctx.plugin.setOption(key: string, value: unknown): void
-ctx.plugin.save(): Promise<void>
-```
-
-**Impact on advisor plugin:**
-- Model selector can persist selections
-- `/advisor configure` can save changes
-- Enable/disable toggles can persist
-- Removes the "update your config manually" toast
-
-**Security consideration:** Config mutation must be scoped to the
-plugin's own options namespace. The plugin must not be able to modify
-other plugins' config or core settings.
-
----
-
 ## 7. Root-Session Limitation Summary
 
 These proposals are ordered by impact on the advisor plugin:
@@ -253,9 +174,11 @@ These proposals are ordered by impact on the advisor plugin:
 | 1 | Child session lifecycle | High - removes root clutter, enables cleanup | Low (host-side only) |
 | 2 | Exact generation usage | High - removes estimates, enables cost tracking | Low (widen return type) |
 | 3 | Direct command callbacks | High - instant control commands | Medium (expose execute field) |
-| 4 | Custom message rendering | Medium - better UX, same behavior | Medium (new slot type) |
 | 5 | Stable hook naming | Low - cleanup, already works | Low (docs only) |
-| 6 | Config write API | Medium - enables persistence | Medium (scoped mutation) |
+
+> TUI companion proposals (custom message renderer slot, config write/apply API)
+> were dropped 2026-09-17 with the V1 TUI surface removal — the current 2.0.5 TUI
+> contract differs entirely (parent docs `opencode-v2-tui-plugin-contract-2.0.5.md`).
 
 ---
 

@@ -1,6 +1,6 @@
 # Advisor Plugin Capability Matrix
 
-Clear separation of implemented server/TUI behavior from host-gated
+Clear separation of implemented server behavior from host-gated
 behavior and root-session limitations. This document is the canonical
 reference for what the plugin can and cannot do at each integration layer.
 
@@ -13,7 +13,7 @@ OpenCode server process and handles all advisor review logic.
 
 | Capability | Status | Notes |
 |---|---|---|
-| Plugin definition | implemented `Plugin.define` | V2 entrypoint |
+| Plugin definition | implemented literal `{ id, setup }` default export | V2 entrypoint; no `Plugin.define` at runtime |
 | Hidden deny-all advisor agents | implemented `ctx.agent.transform` | One per persona, `hidden: true`, `permissions: deny-all` |
 | Deterministic generation sessions | implemented sha256-based IDs | One per project+persona, root sessions (no parentID) |
 | Transient text generation | implemented `ctx.session.generate` | Reviewer inference path |
@@ -34,23 +34,6 @@ OpenCode server process and handles all advisor review logic.
 
 ---
 
-## Implemented: TUI Companion (Optional)
-
-The TUI companion (`src/tui/index.ts`) is a separate optional module that
-provides direct UI integration when the OpenCode TUI is available.
-
-| Capability | Status | Notes |
-|---|---|---|
-| Slash commands | implemented keymap layer | `/advisor-status`, `/advisor-config`, `/advisor-health`, `/advisor-model` |
-| Status page | implemented route | Derived from TuiState.provider + parsed options |
-| Config view | implemented route | Read-only display of current configuration |
-| Availability indicator | implemented slot | `session_prompt_right`; runtime health remains in synthetic notices |
-| Model selector | implemented dialog | Multi-step picker: advisor default or provider -> model -> variant |
-| Headless helpers | implemented pure functions | `deriveAdvisorStates`, `deriveHealthBadge`, `deriveModelCatalog` |
-| Capability check | implemented `checkCapabilities` | Reports what's available at runtime |
-
----
-
 ## Host-Gated: Requires Upstream API Changes
 
 These capabilities are documented and proposed in [UPSTREAM.md](./UPSTREAM.md)
@@ -62,9 +45,6 @@ but cannot be implemented until the OpenCode V2 plugin API is extended.
 | Session cleanup | no `session.remove` in plugin API | UPSTREAM section 1 |
 | Exact generation usage | `generate` returns text only | UPSTREAM section 2 |
 | Generation cost attribution | no cost in generate result | UPSTREAM section 2 |
-| Direct command callbacks | static transforms only | UPSTREAM section 3 |
-| Custom message renderer | no per-message slot | UPSTREAM section 4 |
-| Config persistence | no safe config write API | UPSTREAM section 6 |
 | Hook name stability | `request` vs `context` divergence | UPSTREAM section 5 |
 
 ---
@@ -165,6 +145,6 @@ default and the only verified-safe configuration.
 ## Version Tracking
 
 - **Plugin version:** 0.1.0
-- **Target package:** `@opencode-ai/plugin` 1.18.4
+- **Target types:** hand-written ambient `src/types.ts` (zero-dep; host surface validated on OpenCode v2.0.5 — `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). The historical `@opencode-ai/plugin` 1.18.4 (V1 line) devDependency was removed 2026-09-17.
 - **Validated against:** commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
-- **Last updated:** 2026-07-30
+- **Last updated:** 2026-09-17

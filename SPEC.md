@@ -2,7 +2,7 @@
 
 Status: proposed
 
-Target: OpenCode V2 beta, validated against `@opencode-ai/plugin` 1.18.4 and OpenCode commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
+Target: OpenCode V2; host types are hand-written ambient types in `src/types.ts` (zero-dep) covering the v2.0.5-verified `ctx.model`/`ctx.provider` surface; the historical `@opencode-ai/plugin` 1.18.4 (V1 line) devDependency was dropped 2026-09-17. Historical baseline: commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
 
 Reference behavior: OMP 17.1.1 at commit `69307261c332a78dc41d5a3e14f5af8edc8a3f51` (2026-07-24)
 
@@ -18,11 +18,11 @@ The plugin attaches one or more passive reviewer personas to an OpenCode session
 | `concern` | Material risk or likely wrong direction | Steer a running session; preserve after a terminal answer |
 | `blocker` | Continuing or handing off would clearly be wrong | Steer a running session; may wake an idle terminal session |
 
-`aside` is accepted only as a deprecated migration alias for `nit`. OMP's website and this repository's V1 config use `aside`, while current OMP source uses `nit`.
+`aside` is **not implemented** in the V2 plugin — only `nit` / `concern` / `blocker` are accepted, and `aside` input is rejected. Historical context only: OMP's website and this repository's V1 config use `aside`, while current OMP source uses `nit`.
 
 Recommended V2 architecture:
 
-1. Promise-style V2 plugin exported with `Plugin.define`.
+1. Promise-style V2 plugin exported as a literal `{ id, setup }` default export (no `Plugin.define` at runtime; host types are local declarations in `src/types.ts` — no host-package imports, type or value).
 2. Hidden, deny-all advisor agents registered through `ctx.agent.transform`.
 3. One deterministic advisor generation session per project and persona.
 4. `ctx.session.generate` for transient reviewer inference.
@@ -202,7 +202,7 @@ OMP reports model/provider, state per advisor, message counts, context usage/win
 
 `/advisor configure` is a two-pane editor for project/user scope, roster, add/delete, enablement, model/thinking level, tool grants, shared/persona instructions, usage preview, and save/apply state.
 
-OpenCode V2 cannot reproduce all of this from the documented server plugin API. This spec splits native server-plugin MVP from optional TUI/upstream work.
+OpenCode V2 cannot reproduce all of this from the documented server plugin API. This spec splits native server-plugin MVP from upstream work.
 
 ## 6. Existing V1 Plugin: Prior Art, Not Porting Base
 
@@ -242,7 +242,7 @@ The comment in `advisors.mjs` saying V2 only needs a wrapper and config-key rena
 | Direct command callback | Static command transforms only | Config-first MVP |
 | Native custom message card | Not exposed by server plugin API | Synthetic Notice fallback |
 | Server-plugin toast | Not exposed | Logs plus sparse health notice |
-| TUI plugin API | In source, absent from V2 docs index | Experimental companion only |
+| TUI plugin API | 1.18.4-era surface obsolete; 2.0.5 contract differs | No TUI companion (removed 2026-09-17, §19.2) |
 
 ### 7.1 Hook Naming Risk
 
@@ -358,7 +358,7 @@ Validation:
 - `timeoutMs` is `1000..120000`.
 - `immuneTurns` is `0..20`.
 - Empty roster is valid and means no runtime.
-- `aside` normalizes to `nit` only in explicit migration input.
+- `aside` is not accepted: no migration alias is implemented (`nit` / `concern` / `blocker` only).
 
 ### 8.3 Advisor Model Selector
 
@@ -455,7 +455,7 @@ For default and explicit modes:
 
 `followPrimary` cannot use one fixed advisor-agent model. Before each review, resolve the primary session model from the captured step/context and route generation through a deterministic model-specific advisor agent/session. Keep this mode out of the MVP until model-specific session reuse and cleanup are proven.
 
-The server-only plugin reads model strings from JSONC options. The optional TUI companion uses the live model catalog for interactive selection and writes the same canonical config values; it does not maintain a second model-setting store.
+The server-only plugin reads model strings from JSONC options and does not maintain a second model-setting store.
 
 #### Model Changes During Work
 
@@ -463,7 +463,7 @@ A changed explicit/default model applies to new review generations after success
 
 #### MVP and Later Work
 
-The server MVP includes plugin-wide default, per-persona override, canonical JSONC values, provenance in status output, and hard unresolved-model errors. The optional TUI companion MVP adds the provider/model/variant picker when phase four begins.
+The server MVP includes plugin-wide default, per-persona override, canonical JSONC values, provenance in status output, and hard unresolved-model errors.
 
 Later work includes session-only temporary overrides, follow-primary mode, ordered fallback chains, estimated per-review cost, and recommendation badges such as `fast`, `balanced`, or `deep` derived from catalog metadata.
 
@@ -838,11 +838,9 @@ Expose optional plugin tools:
 
 Do not expose enable/disable mutation unless explicitly granted. Optional `/advisor-status`, `/advisor-review`, and `/advisor-reset` templates can instruct the primary to call one tool, but cost a model turn and are not equivalent to OMP UX.
 
-### 19.2 Optional TUI Companion
+### 19.2 TUI Companion — Removed 2026-09-17
 
-OpenCode source contains an undocumented V2 TUI plugin context with keymap/slash commands, routes, slots, client, and synchronized session data. Treat it as experimental.
-
-A separate companion may provide direct commands, status page, roster editor, prompt-right health badge, and local model/health details. It cannot currently replace one synthetic transcript renderer because no documented per-message slot exists. Exact OMP cards need an upstream renderer slot/message type.
+TUI companion removed 2026-09-17 — V1 TUI surface; the current 2.0.5 TUI contract requires a default-export Solid/JSX plugin (see parent docs); re-add follows the agent-model-tui pattern when live TUI verification is available.
 
 ### 19.3 Desired UX
 
@@ -850,8 +848,6 @@ A separate companion may provide direct commands, status page, roster editor, pr
 - `/advisor status` with persona/model/health/queue/estimated usage.
 - `/advisor dump` with bounded updates and accepted notes.
 - `/advisor configure` project/user roster editor.
-- Compact health badge.
-- Distinct severity-aware transcript card.
 
 ## 20. Usage and Observability
 
@@ -914,11 +910,7 @@ ctx.session.generate(...) -> {
 
 Add direct execute/handled output so control commands do not invoke an LLM.
 
-### 22.4 Message Rendering
-
-Add a TUI renderer keyed by synthetic metadata or message type so plugins can render durable model-visible messages natively.
-
-### 22.5 Stable Hook Name
+### 22.4 Stable Hook Name
 
 Align docs, types, and runtime on `request` versus `context`.
 
@@ -950,11 +942,11 @@ Use Node stdlib for hashing, paths, and files. Keep state in these modules; do n
 ## 24. V2 Skeleton
 
 ```ts
-import { Plugin } from "@opencode-ai/plugin/v2"
+import type { Plugin, PluginContext } from "./types.js"
 
-export default Plugin.define({
+const plugin: Plugin = {
   id: "opencode.advisors",
-  async setup(ctx) {
+  async setup(ctx: PluginContext) {
     const options = parseOptions(ctx.options)
     const controller = new AbortController()
     const runtime = createRuntime(ctx, options, controller.signal)
@@ -972,7 +964,9 @@ export default Plugin.define({
       await runtime.dispose()
     }
   },
-})
+}
+
+export default plugin
 ```
 
 Event subscription runs in background; setup never awaits an infinite stream.
@@ -1027,14 +1021,10 @@ Exit only when every MVP API has executable evidence.
 
 ### Phase 4: UX and Upstream
 
-- Optional TUI companion after API stabilization.
-- Native provider/model/variant selector backed by the live catalog.
 - Effective-model provenance and unresolved-model states in the roster.
-- Status/config pages.
 - Child-session lifecycle proposal.
 - Exact generation usage.
 - Direct command handler.
-- Message renderer slot.
 
 ### Phase 5: Optional Investigation Tools
 
@@ -1101,7 +1091,6 @@ Visible synthetic description in all clients, full body in model context, no dup
 5. Never hard-interrupt by default.
 6. Use deterministic sessions with agent-owned model selection.
 7. Make root-session clutter an explicit beta limitation and seek upstream API.
-8. Keep TUI companion optional until documented.
 
 ## 29. Alternatives Rejected
 
@@ -1145,7 +1134,5 @@ OpenCode V2:
 - Transient generation: <https://github.com/anomalyco/opencode/blob/0374d292327961f5afcbf9cea22a4a7ddc0345f9/packages/core/src/session/generate-node.ts>
 - Session protocol: <https://github.com/anomalyco/opencode/blob/0374d292327961f5afcbf9cea22a4a7ddc0345f9/packages/protocol/src/groups/session.ts>
 - Session events: <https://github.com/anomalyco/opencode/blob/0374d292327961f5afcbf9cea22a4a7ddc0345f9/packages/schema/src/session-event.ts>
-- Synthetic Notice renderer: <https://github.com/anomalyco/opencode/blob/0374d292327961f5afcbf9cea22a4a7ddc0345f9/packages/tui/src/routes/session/index.tsx>
-- Undocumented TUI plugin context: <https://github.com/anomalyco/opencode/blob/0374d292327961f5afcbf9cea22a4a7ddc0345f9/packages/plugin/src/v2/tui/context.ts>
 
 The V2 plugin API is beta. Pinning sources to a release and commit lets implementation distinguish upstream API changes from plugin regressions.

@@ -9,45 +9,6 @@ import type { EmissionState, EmittedNote } from "./emission.js"
 import { runReview } from "./review.js"
 import { buildReviewerPrompt, BASE_POLICY } from "./prompt.js"
 import { discoverWatchdog } from "./guidance.js"
-import {
-  type GlobalSemaphore,
-  type AdvisorHealth,
-  type AdvisorMetrics,
-  type PrimaryRuntime,
-  type SyntheticLedgerEntry,
-  type CoalescedUpdate,
-  type AdvisorDump,
-  createGlobalSemaphore,
-  acquireSlot,
-  releaseSlot,
-  createAdvisorHealth,
-  createAdvisorMetrics,
-} from "./runtime-types.js"
-import {
-  estimateTokens,
-  recordRequest,
-  recordSilence,
-  recordAccepted,
-  recordSuppressed,
-  recordMalformed,
-  recordQuarantined,
-  recordLatency,
-  recordTimeout,
-  recordRetry,
-  recordPause,
-  recordHalt,
-  recordQueueDepth,
-  recordDropped,
-  transitionHealth,
-  recordSuccess,
-  recordTransientFailure,
-  recordDropCycle,
-  recordQuotaExhausted,
-  recordPermanentFailure,
-  shouldDropBacklog,
-  formatDump,
-} from "./metrics.js"
-
 // ── Constants ──
 
 /** Default bound for host RPCs invoked from the synchronous-feeling hook path. */
@@ -237,30 +198,39 @@ export class AdvisorRuntime {
     messages: unknown[]
     tools: Record<string, unknown>
   }): Promise<void> {
-    const advisorID = this.isAdvisorSession(event.sessionID)
-    if (advisorID) {
-      // Request isolation: fixed policy system part, no tools, no prior advisories (SPEC §10.3).
-      event.system = [BASE_POLICY]
-      event.messages = event.messages.filter((m) => {
-        const obj = m as Record<string, unknown>
-        const text = typeof obj.text === "string" ? obj.text : ""
-        return !isAdvisoryMessage(text)
-      })
-      event.tools = {}
-      return
-    }
-
-    const runtime = this.getPrimary(event.sessionID)
-    if (!runtime) return
-
-    // Capture primary agent/model snapshots from context hook (SPEC §10.5).
-    runtime.primaryAgent = event.agent
-    runtime.primaryModel = event.model
-
-    // The pre-dispatch context hook must never block the primary turn on a
-    // host RPC or an internal error — a hung session.get here would freeze
-    // all input (SPEC §7). Location init and queue drain run detached.
+    // The pre-dispatch context hook must never throw into the host (SPEC §10.5)
+    // — including malformed host events — so the entire body is contained from
+    // the first event field read, before any internal logic runs.
     try {
+      const advisorID = this.isAdvisorSession(event.sessionID)
+      if (advisorID) {
+        // Request isolation: fixed policy system part, no tools, no prior advisories (SPEC §10.3).
+        // Fail closed: compute the filtered array BEFORE assigning any field,
+        // so a malformed/non-array `messages` cannot leave `system` mutated
+        // while `messages`/`tools` keep host values.
+        const filtered = Array.isArray(event.messages)
+          ? event.messages.filter((m) => {
+              const obj = m as Record<string, unknown>
+              const text = typeof obj.text === "string" ? obj.text : ""
+              return !isAdvisoryMessage(text)
+            })
+          : []
+        event.system = [BASE_POLICY]
+        event.messages = filtered
+        event.tools = {}
+        return
+      }
+
+      const runtime = this.getPrimary(event.sessionID)
+      if (!runtime) return
+
+      // Capture primary agent/model snapshots from context hook (SPEC §10.5).
+      runtime.primaryAgent = event.agent
+      runtime.primaryModel = event.model
+
+      // The pre-dispatch context hook must never block the primary turn on a
+      // host RPC or an internal error — a hung session.get here would freeze
+      // all input (SPEC §7). Location init and queue drain run detached.
       const fingerprint = fingerprintMessages(event.messages)
       if (runtime.lastFingerprint.length > 0) {
         if (!prefixMatches(runtime.lastFingerprint, fingerprint)) {
@@ -284,7 +254,7 @@ export class AdvisorRuntime {
         }
       }
     } catch {
-      // Never let the hook throw into the host.
+      // Never let the hook throw into the host (SPEC §10.5).
     }
   }
 
@@ -437,12 +407,20 @@ export class AdvisorRuntime {
     // dispatch path. On timeout we leave locationInitialized=false so the next
     // dispatch retries (a slow-but-alive host should not permanently pin the
     // wrong cwd); on explicit rejection we fall back to cwd and stop retrying.
+    let rejected = false
     const info = await boundedCall(
-      this.ctx.session.get({ sessionID: rt.sessionID }) as Promise<Record<string, unknown>>,
+      this.ctx.session.get({ sessionID: rt.sessionID }).catch(() => {
+        rejected = true
+        return undefined
+      }),
       this.rpcTimeoutMs,
       this.abortSignal,
     )
     if (info === undefined) {
+      if (rejected) {
+        // Explicit rejection → deterministic cwd fallback, no retry loop.
+        rt.locationInitialized = true
+      }
       // Timeout or abort — retry next dispatch.
       return
     }
@@ -603,6 +581,11 @@ export class AdvisorRuntime {
 
   private async processQueue(rt: PrimaryRuntime): Promise<void> {
     if (rt.processing) return
+    // Location gate (SPEC §10.5): advisor sessions are created against the
+    // primary's resolved directory, so nothing may dispatch to session.create
+    // before session.get has settled. Pending updates stay queued (already
+    // redacted) until ensureLocationAndDrain retries on the next dispatch.
+    if (!rt.locationInitialized) return
     rt.processing = true
 
     const startEpoch = rt.epoch
@@ -1138,4 +1121,333 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
   isHardInterruptSupported(): boolean {
     return false
   }
+}
+
+// --- consolidated from runtime-types.ts (2026-09-17, coupling fix) ---
+
+// ── Health state machine (SPEC §18) ──
+export type HealthState = "disabled" | "ready" | "running" | "retrying" | "quota_exhausted" | "halted"
+
+export interface AdvisorHealth {
+  state: HealthState
+  consecutiveFailures: number
+  consecutiveDropCycles: number
+  totalFailures: number
+  totalReviews: number
+  lastTransition: number
+  healthNoticeEmitted: boolean
+}
+
+// ── Metrics (SPEC §20) ──
+export interface AdvisorMetrics {
+  requests: number
+  silentReviews: number
+  acceptedNotes: number
+  suppressedNotes: number
+  malformedOutputs: number
+  quarantinedNotes: number
+  inputChars: number
+  outputChars: number
+  estimatedInputTokens: number
+  estimatedOutputTokens: number
+  fanOutLatencyMs: number[]
+  timeouts: number
+  retries: number
+  pauses: number
+  halts: number
+  queueDepth: number[]
+  droppedUpdates: number
+  deliveryRoutes: Record<string, number>
+  personaModel: string
+}
+
+// ── Synthetic ledger entry ──
+export interface SyntheticLedgerEntry {
+  updateID: string
+  sessionID: string
+  assistantMessageID: string
+  notes: { advisor: string; severity: Severity }[]
+  timestamp: number
+}
+
+// ── Per-primary runtime (SPEC §10.4) ──
+export interface PrimaryRuntime {
+  sessionID: string
+  epoch: number
+  lastFingerprint: string[]
+  lastReviewedAssistantIDs: Set<string>
+  stepBuffers: Map<string, StepBuffer>
+  pending: ReviewUpdate[]
+  emission: EmissionState
+  advisorSessionIDs: Map<string, string>
+  advisorSessionsCreated: boolean
+  desynced: boolean
+  projectRoot: string
+  sessionDir: string
+  workspaceID?: string
+  locationInitialized: boolean
+  processing: boolean
+  watchdogCache: string | null | undefined
+  /** Synthetic ledger for self-review filtering (SPEC §16). */
+  syntheticLedger: SyntheticLedgerEntry[]
+  /** Primary agent/model snapshots from context hook. */
+  primaryAgent: string
+  primaryModel: { id: string; providerID: string; variant?: string }
+  /** Plugin-owned marker: true when this session is owned by the plugin. */
+  pluginOwned: boolean
+}
+
+// ── Global generation semaphore ──
+export interface GlobalSemaphore {
+  running: number
+  maxParallel: number
+  waiters: Array<() => void>
+}
+
+export function createGlobalSemaphore(maxParallel: number): GlobalSemaphore {
+  return { running: 0, maxParallel, waiters: [] }
+}
+
+export async function acquireSlot(sem: GlobalSemaphore, signal?: AbortSignal | null): Promise<boolean> {
+  if (signal?.aborted) return false
+  while (sem.running >= sem.maxParallel) {
+    if (signal?.aborted) return false
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = sem.waiters.indexOf(resolve)
+        if (idx >= 0) sem.waiters.splice(idx, 1)
+        reject(new Error("aborted"))
+      }
+      if (signal) signal.addEventListener("abort", onAbort, { once: true })
+      const wrapped = () => {
+        if (signal) signal.removeEventListener("abort", onAbort)
+        resolve()
+      }
+      sem.waiters.push(wrapped)
+    }).catch(() => undefined)
+  }
+  if (signal?.aborted) return false
+  sem.running++
+  return true
+}
+
+export function releaseSlot(sem: GlobalSemaphore): void {
+  sem.running = Math.max(0, sem.running - 1)
+  const next = sem.waiters.shift()
+  if (next) next()
+}
+
+// ── Health factory ──
+export function createAdvisorHealth(): AdvisorHealth {
+  return {
+    state: "ready",
+    consecutiveFailures: 0,
+    consecutiveDropCycles: 0,
+    totalFailures: 0,
+    totalReviews: 0,
+    lastTransition: Date.now(),
+    healthNoticeEmitted: false,
+  }
+}
+
+// ── Metrics factory ──
+export function createAdvisorMetrics(personaModel: string): AdvisorMetrics {
+  return {
+    requests: 0,
+    silentReviews: 0,
+    acceptedNotes: 0,
+    suppressedNotes: 0,
+    malformedOutputs: 0,
+    quarantinedNotes: 0,
+    inputChars: 0,
+    outputChars: 0,
+    estimatedInputTokens: 0,
+    estimatedOutputTokens: 0,
+    fanOutLatencyMs: [],
+    timeouts: 0,
+    retries: 0,
+    pauses: 0,
+    halts: 0,
+    queueDepth: [],
+    droppedUpdates: 0,
+    deliveryRoutes: {},
+    personaModel,
+  }
+}
+
+// ── Coalesced update ──
+export interface CoalescedUpdate {
+  assistantMessageIDs: string[]
+  transcript: string
+  state: "in-progress" | "terminal" | "resync"
+  sessionID: string
+  agent: string
+  model: { id: string; providerID: string; variant?: string }
+}
+
+// ── Bounded dump format ──
+export interface AdvisorDump {
+  sessionID: string
+  status: string
+  pending: number
+  desynced: boolean
+  cooldown: number
+  interrupted: boolean
+  terminalAnswer: boolean
+  epoch: number
+  advisors: {
+    name: string
+    slug: string
+    enabled: boolean
+    model: string
+    health: HealthState
+    metrics: {
+      requests: number
+      accepted: number
+      suppressed: number
+      dropped: number
+      estimatedTokens: number
+    }
+  }[]
+  recentSynthetics: { updateID: string; advisors: string[]; timestamp: number }[]
+}
+
+// --- consolidated from metrics.ts (2026-09-17, coupling fix) ---
+
+// ── Token estimation (SPEC §20: estimates, never exact) ──
+const CHARS_PER_TOKEN = 4
+
+export function estimateTokens(chars: number): number {
+  return Math.ceil(chars / CHARS_PER_TOKEN)
+}
+
+// ── Metrics recording ──
+export function recordRequest(metrics: AdvisorMetrics, inputChars: number): void {
+  metrics.requests++
+  metrics.inputChars += inputChars
+  metrics.estimatedInputTokens += estimateTokens(inputChars)
+}
+
+export function recordSilence(metrics: AdvisorMetrics): void {
+  metrics.silentReviews++
+}
+
+export function recordAccepted(metrics: AdvisorMetrics, outputChars: number, severity: Severity, deliveryRoute: string): void {
+  metrics.acceptedNotes++
+  metrics.outputChars += outputChars
+  metrics.estimatedOutputTokens += estimateTokens(outputChars)
+  metrics.deliveryRoutes[deliveryRoute] = (metrics.deliveryRoutes[deliveryRoute] ?? 0) + 1
+}
+
+export function recordSuppressed(metrics: AdvisorMetrics): void {
+  metrics.suppressedNotes++
+}
+
+export function recordMalformed(metrics: AdvisorMetrics): void {
+  metrics.malformedOutputs++
+}
+
+export function recordQuarantined(metrics: AdvisorMetrics): void {
+  metrics.quarantinedNotes++
+}
+
+export function recordLatency(metrics: AdvisorMetrics, ms: number): void {
+  metrics.fanOutLatencyMs.push(ms)
+  if (metrics.fanOutLatencyMs.length > 100) {
+    metrics.fanOutLatencyMs = metrics.fanOutLatencyMs.slice(-100)
+  }
+}
+
+export function recordTimeout(metrics: AdvisorMetrics): void {
+  metrics.timeouts++
+}
+
+export function recordRetry(metrics: AdvisorMetrics): void {
+  metrics.retries++
+}
+
+export function recordPause(metrics: AdvisorMetrics): void {
+  metrics.pauses++
+}
+
+export function recordHalt(metrics: AdvisorMetrics): void {
+  metrics.halts++
+}
+
+export function recordQueueDepth(metrics: AdvisorMetrics, depth: number): void {
+  metrics.queueDepth.push(depth)
+}
+
+export function recordDropped(metrics: AdvisorMetrics): void {
+  metrics.droppedUpdates++
+}
+
+// ── Health transitions (SPEC §18) ──
+export function transitionHealth(health: AdvisorHealth, to: AdvisorHealth["state"], now: number = Date.now()): void {
+  health.state = to
+  health.lastTransition = now
+  health.healthNoticeEmitted = false
+}
+
+export function recordSuccess(health: AdvisorHealth): void {
+  health.consecutiveFailures = 0
+  health.consecutiveDropCycles = 0
+  health.totalReviews++
+  if (health.state === "retrying" || health.state === "quota_exhausted") {
+    transitionHealth(health, "running")
+  }
+}
+
+export function recordTransientFailure(health: AdvisorHealth): void {
+  health.consecutiveFailures++
+  health.totalFailures++
+  if (health.state !== "running" && health.state !== "retrying") return
+  transitionHealth(health, "retrying")
+}
+
+export function recordDropCycle(health: AdvisorHealth): void {
+  health.consecutiveDropCycles++
+  if (health.consecutiveDropCycles >= 3) {
+    transitionHealth(health, "halted")
+  }
+}
+
+export function recordQuotaExhausted(health: AdvisorHealth): void {
+  transitionHealth(health, "quota_exhausted")
+}
+
+export function recordPermanentFailure(health: AdvisorHealth): void {
+  transitionHealth(health, "halted")
+}
+
+export function shouldDropBacklog(health: AdvisorHealth): boolean {
+  return health.consecutiveFailures >= 3
+}
+
+export function shouldHalt(health: AdvisorHealth): boolean {
+  return health.consecutiveDropCycles >= 3
+}
+
+// ── Bounded dump formatting (SPEC §19.3) ──
+export function formatDump(dump: AdvisorDump): string {
+  const lines: string[] = []
+  lines.push(`Session: ${dump.sessionID}`)
+  lines.push(`Status: ${dump.status} | Epoch: ${dump.epoch}`)
+  lines.push(`Pending: ${dump.pending} | Desynced: ${dump.desynced} | Cooldown: ${dump.cooldown}`)
+  lines.push(`Interrupted: ${dump.interrupted} | Terminal: ${dump.terminalAnswer}`)
+  lines.push("")
+  lines.push("Advisors:")
+  for (const a of dump.advisors) {
+    lines.push(`  ${a.name} (${a.slug}) - ${a.health} | Model: ${a.model}`)
+    lines.push(`    Requests: ${a.metrics.requests} | Accepted: ${a.metrics.accepted} | Suppressed: ${a.metrics.suppressed} | Dropped: ${a.metrics.dropped}`)
+    lines.push(`    Est. tokens: ${a.metrics.estimatedTokens}`)
+  }
+  if (dump.recentSynthetics.length > 0) {
+    lines.push("")
+    lines.push(`Recent synthetics (last ${dump.recentSynthetics.length}):`)
+    for (const s of dump.recentSynthetics) {
+      lines.push(`  ${s.updateID} by ${s.advisors.join(", ")} at ${new Date(s.timestamp).toISOString()}`)
+    }
+  }
+  return lines.join("\n")
 }
