@@ -108,3 +108,7 @@ A cross-provider advisor means your transcript data reaches another provider. Th
 ## Known Limitation
 
 Advisor sessions are created as root sessions because the exposed V2 plugin `create` omits `parentID` and `title`. Deterministic session IDs prevent unbounded duplication. Upstream child-session support is the intended fix.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
