@@ -68,13 +68,13 @@ A file discovered under `~/.config/opencode/plugins/` is validated as a generic 
 
 ### 2. No build step is required for live loading
 
-The v2 loader executes TypeScript source (since beta-18286). `bun run build` remains optional local tooling (`dist/`); it is not required to load the plugin. The `build` script is available as:
+The v2 loader executes TypeScript source (since beta-18286). `bun run bundle` remains optional local tooling (`dist/`); it is not required to load the plugin. The `bundle` script is available as:
 
 ```json
 "scripts": {
   "typecheck": "tsc --noEmit",
   "test": "bun test",
-  "build": "bun build src/index.ts --outdir dist --target node --format esm"
+  "bundle": "bun build src/index.ts --outdir dist --target node --format esm"
 }
 ```
 
@@ -173,8 +173,8 @@ bun test
 # 2. Typecheck
 bun run typecheck
 
-# 3. Build (optional local tooling)
-bun run build
+# 3. Bundle (optional local tooling)
+bun run bundle
 
 # 4. Smoke-test the entry
 bun -e 'import("./index.ts").then(m => {
@@ -205,7 +205,7 @@ If any step fails, **do not** create a legacy file-plugin shim. Fix the failure 
 | opencode package cache | `~/.cache/opencode/` |
 | This plugin source | `<repo>/src/` |
 | This plugin tests | `<repo>/test/` |
-| This plugin built output (after build) | `<repo>/dist/` |
+| This plugin built output (after bundle) | `<repo>/dist/` |
 
 ---
 

@@ -44,7 +44,7 @@ The plugin loads from TypeScript source with no build step: the OpenCode
 directory loader resolves the repo-root `index.ts` (a 3-line re-export of
 `src/index.ts`), with `package.json` beside it as the loader requires. The
 `exports` field points tooling and import consumers at the same root
-`index.ts`; `bun run build` remains available as optional local tooling.
+`index.ts`; `bun run bundle` remains available as optional local tooling.
 
 The plugin is **disabled unless `enabled: true`** is set. There is no implicit activation from a sidecar config file.
 
@@ -76,13 +76,15 @@ Key options (the full option set is defined in `src/options.ts`):
 
 Out-of-range values are rejected with a path-specific error, not silently clamped.
 
-## Build
+## Bundle
 
 ```bash
-bun run build    # optional local tooling: dist/index.js
+bun run bundle   # optional local tooling: dist/index.js
 bun run typecheck
 bun test
 ```
+
+The script is named `bundle`, not `build`: lifecycle-named scripts (`build`, `prepare`, `preinstall`, `postinstall`, `install`, `prepack`) trigger the host's git-dependency preparation path during Git-hosted plugin installation, which is not lifecycle-safe; `bundle` avoids it.
 
 ## API Exports
 

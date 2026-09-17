@@ -60,4 +60,16 @@ describe("static release gates", () => {
     // Host types are local (zero-dep) — the src-wide scan above is the full gate.
     expect(externalImports(src)).toEqual([])
   })
+
+  it("keeps lifecycle script names out of package.json for Git-hosted plugin installs", () => {
+    const pkg: { scripts?: Record<string, string> } = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf-8"),
+    )
+    const scripts = pkg.scripts ?? {}
+    // Git-hosted install lifecycle safety: these script names (or workspaces) trigger the host's git-dependency preparation path.
+    for (const name of ["postinstall", "preinstall", "install", "prepare", "prepack", "build"]) {
+      expect(scripts).not.toHaveProperty(name)
+    }
+    expect(pkg).not.toHaveProperty("workspaces")
+  })
 })

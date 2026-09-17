@@ -19,7 +19,7 @@
     "yaml": "^2.9.0"
   },
   "scripts": {
-    "build": "bun build src/index.ts --outdir dist --target node --format esm",
+    "bundle": "bun build src/index.ts --outdir dist --target node --format esm",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   }
