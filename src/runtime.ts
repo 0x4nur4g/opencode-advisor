@@ -14,7 +14,7 @@ import { discoverWatchdog } from "./guidance.js"
 /** Default bound for host RPCs invoked from the synchronous-feeling hook path. */
 export const HOOK_RPC_TIMEOUT_MS = 5000
 
-/** Max time to wait for sync backlog drain in the context hook (SPEC §11.3). */
+/** Max time to wait for sync backlog drain in the context hook. */
 const SYNC_BACKLOG_MAX_WAIT_MS = 30_000
 
 /** Max synthetic ledger entries retained per primary. */
@@ -29,7 +29,7 @@ const RECONNECT_BASE_DELAY_MS = 500
 /** Max reconnect delay in ms. */
 const RECONNECT_MAX_DELAY_MS = 16_000
 
-// ── Hard interruption stance (SPEC §8.1 / §28.5) ──
+// ── Hard interruption stance ──
 
 /**
  * Hard interruption (calling `session.interrupt` to cancel an in-flight primary
@@ -46,7 +46,7 @@ const RECONNECT_MAX_DELAY_MS = 16_000
  * Race a promise against a timeout and an optional abort signal. Resolves to
  * the value on success, or `undefined` on timeout/abort/rejection. Never throws,
  * never hangs — used on the primary dispatch path where a hung host RPC would
- * freeze the whole session (SPEC §7 pre-dispatch context hook).
+ * freeze the whole session (pre-dispatch context hook).
  */
 async function boundedCall<T>(
   promise: Promise<T>,
@@ -80,7 +80,7 @@ async function boundedCall<T>(
   }
 }
 
-// ── Coalescing (SPEC §11.1) ──
+// ── Coalescing ───
 
 /**
  * Coalesce pending ReviewUpdates into fewer batches, bounded by maxInputChars.
@@ -159,10 +159,10 @@ export class AdvisorRuntime {
   private abortSignal: AbortSignal | null = null
   private rpcTimeoutMs: number
 
-  // ── Global generation semaphore (SPEC §11.1) ──
+  // ── Global generation semaphore ──
   private globalSemaphore: GlobalSemaphore
 
-  // ── Per-advisor health & metrics (SPEC §18 / §20) ──
+  // ── Per-advisor health & metrics ──
   private advisorHealth = new Map<string, AdvisorHealth>()
   private advisorMetrics = new Map<string, AdvisorMetrics>()
 
@@ -188,7 +188,7 @@ export class AdvisorRuntime {
     }
   }
 
-  // ── Context hook (SPEC §10.5) ──
+  // ── Context hook ───
 
   async onContext(event: {
     sessionID: string
@@ -198,13 +198,13 @@ export class AdvisorRuntime {
     messages: unknown[]
     tools: Record<string, unknown>
   }): Promise<void> {
-    // The pre-dispatch context hook must never throw into the host (SPEC §10.5)
+    // The pre-dispatch context hook must never throw into the host
     // — including malformed host events — so the entire body is contained from
     // the first event field read, before any internal logic runs.
     try {
       const advisorID = this.isAdvisorSession(event.sessionID)
       if (advisorID) {
-        // Request isolation: fixed policy system part, no tools, no prior advisories (SPEC §10.3).
+        // Request isolation: fixed policy system part, no tools, no prior advisories.
         // Fail closed: compute the filtered array BEFORE assigning any field,
         // so a malformed/non-array `messages` cannot leave `system` mutated
         // while `messages`/`tools` keep host values.
@@ -224,17 +224,17 @@ export class AdvisorRuntime {
       const runtime = this.getPrimary(event.sessionID)
       if (!runtime) return
 
-      // Capture primary agent/model snapshots from context hook (SPEC §10.5).
+      // Capture primary agent/model snapshots from context hook.
       runtime.primaryAgent = event.agent
       runtime.primaryModel = event.model
 
       // The pre-dispatch context hook must never block the primary turn on a
       // host RPC or an internal error — a hung session.get here would freeze
-      // all input (SPEC §7). Location init and queue drain run detached.
+      // all input. Location init and queue drain run detached.
       const fingerprint = fingerprintMessages(event.messages)
       if (runtime.lastFingerprint.length > 0) {
         if (!prefixMatches(runtime.lastFingerprint, fingerprint)) {
-          // Transcript shrink/change: clear stale queued deltas and reviewer memory (SPEC §10.5)
+          // Transcript shrink/change: clear stale queued deltas and reviewer memory
           this.invalidateEpochLocked(runtime)
           runtime.stepBuffers.clear()
           runtime.pending = []
@@ -246,7 +246,7 @@ export class AdvisorRuntime {
 
       void this.ensureLocationAndDrain(runtime)
 
-      // Sync backlog: if configured, wait for pending reviews when lag crosses threshold (SPEC §11.3).
+      // Sync backlog: if configured, wait for pending reviews when lag crosses threshold.
       if (this.options.review.syncBacklog !== "off" && runtime.pending.length > 0) {
         const threshold = this.options.review.syncBacklog as number
         if (runtime.pending.length >= threshold) {
@@ -254,7 +254,7 @@ export class AdvisorRuntime {
         }
       }
     } catch {
-      // Never let the hook throw into the host (SPEC §10.5).
+      // Never let the hook throw into the host.
     }
   }
 
@@ -274,7 +274,7 @@ export class AdvisorRuntime {
     }
   }
 
-  // ── Event stream consumer (SPEC §10.5) ──
+  // ── Event stream consumer ───
 
   async consumeEvents(stream: AsyncIterable<unknown>, signal?: AbortSignal): Promise<void> {
     const iterator = stream[Symbol.asyncIterator]()
@@ -295,7 +295,7 @@ export class AdvisorRuntime {
       for (const rt of this.primaries.values()) {
         rt.desynced = true
       }
-      // Reconnect loop with bounded exponential backoff (SPEC §10.5)
+      // Reconnect loop with bounded exponential backoff
       if (!this.stopped && !effectiveSignal?.aborted && this.reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
         this.reconnectAttempt++
         const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempt - 1), RECONNECT_MAX_DELAY_MS)
@@ -324,7 +324,7 @@ export class AdvisorRuntime {
     const rt = this.primaries.get(sessionID)
     if (!rt) return
 
-    // Skip events for plugin-owned sessions (SPEC §8.1)
+    // Skip events for plugin-owned sessions
     if (rt.pluginOwned) return
 
     switch (type) {
@@ -398,7 +398,7 @@ export class AdvisorRuntime {
     }
   }
 
-  // ── Location (SPEC §10.5) ──
+  // ── Location ───
 
   private async ensureSessionLocation(rt: PrimaryRuntime): Promise<void> {
     if (rt.locationInitialized) return
@@ -492,7 +492,7 @@ export class AdvisorRuntime {
     const hasContent = buffer.text.length > 0 || buffer.tools.size > 0 || buffer.reasoning.length > 0
     if (!hasContent) return
 
-    // After stream disconnect/history rewrite, next review is labeled resync (SPEC §10.5).
+    // After stream disconnect/history rewrite, next review is labeled resync.
     const state: ReviewUpdate["state"] = rt.desynced
       ? "resync"
       : rt.emission.status === "running"
@@ -503,7 +503,7 @@ export class AdvisorRuntime {
     const update: ReviewUpdate = {
       sessionID,
       assistantMessageID,
-      // Secrets are redacted before dispatch to the reviewer (SPEC §15 / §21).
+      // Secrets are redacted before dispatch to the reviewer.
       transcript: redactSecrets(renderTranscript(buffer, this.options.review.maxInputChars, rt.primaryAgent, rt.primaryModel)),
       state,
       agent: rt.primaryAgent,
@@ -571,7 +571,7 @@ export class AdvisorRuntime {
     resetEmissionState(rt.emission)
   }
 
-  // ── Epoch management (SPEC §10.5) ──
+  // ── Epoch management ───
 
   private invalidateEpochLocked(rt: PrimaryRuntime): void {
     rt.epoch++
@@ -581,7 +581,7 @@ export class AdvisorRuntime {
 
   private async processQueue(rt: PrimaryRuntime): Promise<void> {
     if (rt.processing) return
-    // Location gate (SPEC §10.5): advisor sessions are created against the
+    // Location gate: advisor sessions are created against the
     // primary's resolved directory, so nothing may dispatch to session.create
     // before session.get has settled. Pending updates stay queued (already
     // redacted) until ensureLocationAndDrain retries on the next dispatch.
@@ -592,10 +592,10 @@ export class AdvisorRuntime {
 
     try {
       while (rt.pending.length > 0) {
-        // Epoch check: if the epoch changed while we were processing, stale work is invalid (SPEC §4.1)
+        // Epoch check: if the epoch changed while we were processing, stale work is invalid
         if (rt.epoch !== startEpoch) break
 
-        // Coalesce pending updates (SPEC §11.1)
+        // Coalesce pending updates
         const coalesced = coalescePending(rt.pending, this.options.review.maxInputChars)
         if (coalesced.length === 0) break
 
@@ -644,7 +644,7 @@ export class AdvisorRuntime {
       const sessionID = sessionIDs.get(advisor.slug)
       if (!sessionID) return null
 
-      // No generation without a fixed model. followPrimary is deferred (SPEC §8.3).
+      // No generation without a fixed model. followPrimary is deferred.
       const effectiveModel = advisor.model
         ?? this.options.defaultModel
         ?? undefined
@@ -656,7 +656,7 @@ export class AdvisorRuntime {
       const metrics = this.advisorMetrics.get(advisor.slug)
       if (health?.state === "halted" || health?.state === "disabled") return null
 
-      // Acquire global semaphore slot (SPEC §11.1)
+      // Acquire global semaphore slot
       const acquired = await acquireSlot(this.globalSemaphore, signal)
       if (!acquired) return null
 
@@ -756,12 +756,12 @@ export class AdvisorRuntime {
 
     const decision = decideDelivery(rt.emission, maxSeverity, this.options.delivery.wakeOnTerminalBlocker)
 
-    // Preserved/queued notes do not arm cooldown (SPEC §16).
+    // Preserved/queued notes do not arm cooldown.
     if (shouldArmCooldown(decision)) {
       rt.emission.cooldownRemaining = this.options.delivery.immuneTurns
     }
 
-    // Record synthetic in ledger (SPEC §16)
+    // Record synthetic in ledger
     rt.syntheticLedger.push({
       updateID,
       sessionID: batch.sessionID,
@@ -785,11 +785,11 @@ export class AdvisorRuntime {
       // Delivery failure is non-fatal — primary continues
     }
 
-    // Emit health notice on transition to quota_exhausted or halted (SPEC §18)
+    // Emit health notice on transition to quota_exhausted or halted
     this.emitHealthNoticesIfNeeded(batch.sessionID)
   }
 
-  // ── Sync backlog drain (SPEC §11.3) ──
+  // ── Sync backlog drain ───
 
   private async drainSyncBacklog(
     rt: PrimaryRuntime,
@@ -816,7 +816,7 @@ export class AdvisorRuntime {
       // Epoch check: abort if state changed during drain
       if (rt.epoch !== startEpoch) return
 
-      // If results arrived, append advisory to current mutable messages (SPEC §11.3)
+      // If results arrived, append advisory to current mutable messages
       // The synthetic was already persisted by processQueue; we just need to
       // make it visible in the current context. The hook's event.messages is
       // mutable, but we don't need to append synthetics here — they're already
@@ -826,7 +826,7 @@ export class AdvisorRuntime {
     }
   }
 
-  // ── Health notices (SPEC §18) ──
+  // ── Health notices ───
 
   private async emitHealthNoticesIfNeeded(sessionID: string): Promise<void> {
     for (const advisor of this.options.advisors) {
@@ -853,7 +853,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     }
   }
 
-  // ── Advisor session management (SPEC §10.2) ──
+  // ── Advisor session management ───
 
   private async getOrCreateAdvisorSessions(rt: PrimaryRuntime): Promise<Map<string, string>> {
     if (rt.advisorSessionsCreated) return rt.advisorSessionIDs
@@ -867,7 +867,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
 
       const id = deterministicSessionID(rt.sessionDir, rt.workspaceID, "opencode.advisors", advisor.slug)
 
-      // Mark as plugin-owned before creation (SPEC §10.2)
+      // Mark as plugin-owned before creation
       // This prevents the session from triggering self-review
       this.advisorSessions.add(id)
 
@@ -972,7 +972,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     }
   }
 
-  // ── Status reporting (SPEC §19.1 / §19.3) ──
+  // ── Status reporting ───
 
   getStatus(sessionID?: string): unknown {
     if (sessionID) {
@@ -1041,7 +1041,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     }
   }
 
-  // ── Bounded dump (SPEC §19.3) ──
+  // ── Bounded dump ── ──
 
   getDump(sessionID: string): string {
     const rt = this.primaries.get(sessionID)
@@ -1088,7 +1088,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     return formatDump(dump)
   }
 
-  // ── Tool-accessible commands (SPEC §19.1) ──
+  // ── Tool-accessible commands ───
 
   async reviewNow(sessionID: string): Promise<string> {
     const rt = this.primaries.get(sessionID)
@@ -1125,7 +1125,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
 
 // --- consolidated from runtime-types.ts (2026-09-17, coupling fix) ---
 
-// ── Health state machine (SPEC §18) ──
+// ── Health state machine ───
 export type HealthState = "disabled" | "ready" | "running" | "retrying" | "quota_exhausted" | "halted"
 
 export interface AdvisorHealth {
@@ -1138,7 +1138,7 @@ export interface AdvisorHealth {
   healthNoticeEmitted: boolean
 }
 
-// ── Metrics (SPEC §20) ──
+// ── Metrics ───
 export interface AdvisorMetrics {
   requests: number
   silentReviews: number
@@ -1170,7 +1170,7 @@ export interface SyntheticLedgerEntry {
   timestamp: number
 }
 
-// ── Per-primary runtime (SPEC §10.4) ──
+// ── Per-primary runtime ───
 export interface PrimaryRuntime {
   sessionID: string
   epoch: number
@@ -1188,7 +1188,7 @@ export interface PrimaryRuntime {
   locationInitialized: boolean
   processing: boolean
   watchdogCache: string | null | undefined
-  /** Synthetic ledger for self-review filtering (SPEC §16). */
+  /** Synthetic ledger for self-review filtering. */
   syntheticLedger: SyntheticLedgerEntry[]
   /** Primary agent/model snapshots from context hook. */
   primaryAgent: string
@@ -1314,7 +1314,7 @@ export interface AdvisorDump {
 
 // --- consolidated from metrics.ts (2026-09-17, coupling fix) ---
 
-// ── Token estimation (SPEC §20: estimates, never exact) ──
+// ── Token estimation (estimates, never exact) ──
 const CHARS_PER_TOKEN = 4
 
 export function estimateTokens(chars: number): number {
@@ -1382,7 +1382,7 @@ export function recordDropped(metrics: AdvisorMetrics): void {
   metrics.droppedUpdates++
 }
 
-// ── Health transitions (SPEC §18) ──
+// ── Health transitions ───
 export function transitionHealth(health: AdvisorHealth, to: AdvisorHealth["state"], now: number = Date.now()): void {
   health.state = to
   health.lastTransition = now
@@ -1428,7 +1428,7 @@ export function shouldHalt(health: AdvisorHealth): boolean {
   return health.consecutiveDropCycles >= 3
 }
 
-// ── Bounded dump formatting (SPEC §19.3) ──
+// ── Bounded dump formatting ───
 export function formatDump(dump: AdvisorDump): string {
   const lines: string[] = []
   lines.push(`Session: ${dump.sessionID}`)

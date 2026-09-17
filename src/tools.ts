@@ -4,7 +4,7 @@ import type { AdvisorRuntime } from "./runtime.js"
 /**
  * Register plugin tools. Each tool binds to the tool execution context's
  * sessionID (`execCtx.sessionID`) — no sessionID input is exposed in the
- * jsonSchema (SPEC §19.1). Tools invoked without a bound session return
+ * jsonSchema. Tools invoked without a bound session return
  * `{ error: "no-session-context" }` and never reach the runtime.
  *
  * Tools expose bounded structured results — no unbounded diagnostic dumps.

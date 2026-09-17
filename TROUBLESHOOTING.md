@@ -1,6 +1,6 @@
 # Troubleshooting & Operational Lessons
 
-Findings from debugging opencode v2 chat failures caused by this plugin. Update this doc every time a new failure mode is found.
+Findings from debugging an opencode v2 chat failure that traced to a manually-created shim/compat file, not the plugin itself. Update this doc every time a new failure mode is found.
 
 ---
 
@@ -15,10 +15,10 @@ User sends any message in opencode v2 chat -> no response. The model generates o
 A shim file at `~/.config/opencode/plugins/advisors-v2.ts`:
 
 ```ts
-export { default } from "/Users/notme/tools/opencode-advisors-v2/src/index.ts"
+export { default } from "<repo>/src/index.ts"
 ```
 
-This re-exports from the v2 plugin's **TypeScript source**. opencode v2's plugin loader cannot execute `.ts` source - it needs a built `.mjs`/`.js` module that default-exports an object with a `server()` method (or whatever shape `@opencode-ai/plugin/v2/promise`'s `define()` returns).
+This hand-made file re-exported the plugin's **TypeScript source** through the legacy generic file-plugin loader. The premise that made it fail was the shim, not `.ts` loading: opencode v2's plugin loader **does** execute TypeScript source (since beta-18286; this repository loads its `index.ts` entry with no build step). A file discovered under `~/.config/opencode/plugins/` is validated as a generic plugin module and must default-export an object with a `server()` method — the v2 `{ id, setup }` contract this plugin uses does not provide one.
 
 ### Two failure modes, same cause
 
@@ -45,17 +45,13 @@ rm ~/.config/opencode/plugins/advisors-v2.ts
 
 ### Correct installation
 
-Build the package, then load it through the V2 `plugins` configuration. Do not create a legacy file-plugin shim.
-
-```bash
-bun run build
-```
+Load the package through the V2 `plugins` configuration. No build is required for live loading; do not create a legacy file-plugin shim.
 
 ```jsonc
 {
   "plugins": [
     {
-      "package": "/Users/notme/tools/opencode-advisors-v2",
+      "package": "/absolute/path/to/opencode-advisors-v2",
       "options": { "enabled": true }
     }
   ]
@@ -68,33 +64,33 @@ bun run build
 
 ### 1. Do not install a V2 promise plugin through a legacy file shim
 
-A file discovered under `~/.config/opencode/plugins/` is validated as a generic plugin module with a `server` export. This package uses the V2 promise contract (`id` + `setup`) and belongs in the V2 `plugins` configuration after it is built.
+A file discovered under `~/.config/opencode/plugins/` is validated as a generic plugin module with a `server` export. This package uses the V2 promise contract (`id` + `setup`) and belongs in the V2 `plugins` configuration.
 
-### 2. The plugin must build before it can be tested live
+### 2. No build step is required for live loading
 
-`package.json` must have a `build` script. Without it, the plugin cannot be loaded into opencode v2 - only unit-tested in isolation.
+The v2 loader executes TypeScript source (since beta-18286). `bun run build` remains optional local tooling (`dist/`); it is not required to load the plugin. The `build` script is available as:
 
 ```json
 "scripts": {
   "typecheck": "tsc --noEmit",
   "test": "bun test",
-  "build": "bun build src/index.ts --outdir dist --target=bun --format=esm"
+  "build": "bun build src/index.ts --outdir dist --target node --format esm"
 }
 ```
 
-### 3. Smoke-test the built module before loading
+### 3. Smoke-test the entry before loading
 
-Before dropping a shim into `~/.config/opencode/plugins/`, verify the built module actually default-exports a valid v2 plugin:
+Before loading the plugin into opencode v2, verify the entry actually default-exports a valid v2 plugin:
 
 ```bash
-bun -e 'import("./dist/index.js").then(m => {
+bun -e 'import("./index.ts").then(m => {
   const p = m.default;
   if (typeof p?.setup !== "function") throw new Error("not a valid v2 plugin");
   console.log("ok", p.id);
 })'
 ```
 
-If this fails, do not configure the package. If the log says `must default export an object with server()`, the package was sent through the wrong loader; remove the file shim and use the V2 `plugins` configuration.
+If this fails, do not configure the package. If the log says `must default export an object with server()`, the package was sent through the legacy file-plugin loader; remove the file shim and use the V2 `plugins` configuration.
 
 ### 4. Check the log before declaring "chat is broken"
 
@@ -128,7 +124,7 @@ These are **non-fatal** - opencode v2 continues without them. Don't chase these 
 - `opencode.json` `"plugin": [...]` - v1 array of paths/packages, loaded by v1 loader
 - `opencode.json` `"plugins": [{ "package": "...", "options": {...} }]` - v2 array with options, loaded by v2 loader
 
-Mixing them causes confusion. The v2 `plugins` key accepts `package` pointing at a built module path or npm package name. It does **not** accept `.ts` source.
+Mixing them causes confusion. The v2 `plugins` key accepts `package` pointing at a directory path or npm package name; the entry must default-export the v2 `{ id, setup }` contract. TypeScript source is supported (since beta-18286; no build step required).
 
 ### 7. When chat stops responding, check these in order
 
@@ -136,22 +132,16 @@ Mixing them causes confusion. The v2 `plugins` key accepts `package` pointing at
 2. `tail -30 ~/.local/share/opencode/log/opencode.log` - what's the last activity?
 3. `grep "Failed to drain Session" ~/.local/share/opencode/log/opencode.log | tail` - tool registry crash?
 4. `grep "failed to load plugin" ~/.local/share/opencode/log/opencode.log | tail` - plugin load failure?
-5. `ls ~/.config/opencode/plugins/` - any stray shims pointing at unbuilt source?
+5. `ls ~/.config/opencode/plugins/` - any stray shims?
 6. `curl -sS --max-time 5 <provider baseURL>/v1/models` - is the model provider reachable?
 
-### 8. The V2 promise entrypoint must export through `define()`
+### 8. The V2 entrypoint default-exports a literal `{ id, setup }` object
 
-`src/index.ts` must end with:
+`src/index.ts` ends with:
 ```ts
-export default define(plugin)
+export default plugin
 ```
-where `plugin` is an object with `id` and `setup`. Without `define()`, the loader sees a plain object and rejects it. Without `setup`, the loader rejects it. A `server()` error instead indicates that the generic file-plugin loader was used.
-
-> **Addendum (2026-09-11):** the statement above is stale. A literal
-> `export default { id, setup }` object — no `define()`, no `@opencode-ai/*`
-> runtime import — is runtime-verified to register/activate on current betas
-> (see parent-tree doc `opencode-v2-plugin-raw-object-export.md`;
-> `define()` is identity in pinned 1.18.4). This plugin now ships that literal form.
+where `plugin` is a literal object with `id` and `setup` — no `define()` wrapper and no `@opencode-ai/*` runtime import. This form is runtime-verified from beta-18286 through v2.0.5. Without `setup`, the loader rejects the plugin. A `server()` error instead indicates that the legacy file-plugin loader was used.
 
 ### 9. Keep a known-good `opencode.json` backup
 
@@ -164,7 +154,7 @@ cp ~/.config/opencode/opencode.json ~/.config/opencode/opencode.json.bak
 
 Stale session state in `~/.local/share/opencode/storage/` can mask or cause issues. When smoke-testing the plugin live, start opencode v2 in a fresh directory:
 ```bash
-mkdir -p /tmp/oc2-test && cd /tmp/oc2-test && opencode2
+mkdir -p /tmp/advisors-smoke && cd /tmp/advisors-smoke && opencode2
 ```
 This avoids picking up session state from other projects.
 
@@ -175,7 +165,7 @@ This avoids picking up session state from other projects.
 Before declaring the plugin ready to load into opencode v2:
 
 ```bash
-cd /Users/notme/tools/opencode-advisors-v2
+cd <repo>
 
 # 1. Unit tests
 bun test
@@ -183,24 +173,23 @@ bun test
 # 2. Typecheck
 bun run typecheck
 
-# 3. Build
+# 3. Build (optional local tooling)
 bun run build
 
-# 4. Smoke-test the built module
-bun -e 'import("./dist/index.js").then(m => {
+# 4. Smoke-test the entry
+bun -e 'import("./index.ts").then(m => {
   const p = m.default;
   if (typeof p?.setup !== "function") throw new Error("invalid v2 plugin");
   console.log("ok", p.id);
 })'
 
-# 5. Drop shim and load live
-cp <shim> ~/.config/opencode/plugins/advisors-v2.ts
+# 5. Load live through the V2 plugins configuration (README install path)
 cd /tmp && opencode2
 # In chat: /api/plugin  ->  should list opencode.advisors
 # Send a message ->  should respond, no "Failed to drain" in log
 ```
 
-If any step fails, **do not** drop the shim into `~/.config/opencode/plugins/`. Fix the build first.
+If any step fails, **do not** create a legacy file-plugin shim. Fix the failure first.
 
 ---
 
@@ -213,11 +202,10 @@ If any step fails, **do not** drop the shim into `~/.config/opencode/plugins/`. 
 | opencode v2 log | `~/.local/share/opencode/log/opencode.log` |
 | opencode v2 main DB | `~/.local/share/opencode/opencode.db` |
 | opencode v2 next DB | `~/.local/share/opencode/opencode-next.db` |
-| opencode v2 TUI DB | `~/.local/share/opencode/opencode-tui-v2.db` |
 | opencode package cache | `~/.cache/opencode/` |
-| This plugin source | `/Users/notme/tools/opencode-advisors-v2/src/` |
-| This plugin tests | `/Users/notme/tools/opencode-advisors-v2/test/` |
-| This plugin built output (after build) | `/Users/notme/tools/opencode-advisors-v2/dist/` |
+| This plugin source | `<repo>/src/` |
+| This plugin tests | `<repo>/test/` |
+| This plugin built output (after build) | `<repo>/dist/` |
 
 ---
 

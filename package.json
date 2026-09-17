@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "OpenCode v2 plugin: passive reviewer advisors that watch completed model steps and emit concise nit/concern/blocker notes",
+  "repository": { "type": "git", "url": "git+https://github.com/0x4nur4g/opencode-advisors-v2.git" },
+  "homepage": "https://github.com/0x4nur4g/opencode-advisors-v2#readme",
+  "bugs": { "url": "https://github.com/0x4nur4g/opencode-advisors-v2/issues" },
+  "keywords": ["opencode", "opencode-plugin", "opencode-v2", "advisors", "code-review", "llm"],
   "exports": {
     ".": "./index.ts"
   },

@@ -23,19 +23,19 @@ export interface AdvisorRegistrationResult {
 /**
  * Register hidden, deny-all advisor agents. Resolves effective models through
  * the live catalog before registration. Advisors with unresolved models are
- * skipped (no enabled unresolved advisor agent — SPEC §8.3).
+ * skipped (no enabled unresolved advisor agent).
  *
  * Model precedence:
  *   followPrimary: true > per-advisor model > plugin defaultModel > no_model
  *
- * SPEC §10.1: Hidden advisor agents with deny-all permissions, mode all,
+ * Hidden advisor agents with deny-all permissions, mode all,
  * model only when resolved.
  */
 export async function registerAdvisorAgents(
   ctx: RuntimePluginContext,
   options: ParsedOptions,
 ): Promise<AdvisorRegistrationResult> {
-  // Snapshot the live catalog for model resolution (SPEC §8.3: transform-only adapter)
+  // Snapshot the live catalog for model resolution (transform-only adapter)
   const catalog = await snapshotCatalog(ctx as PluginContext)
 
   const resolvedList: ResolvedAdvisor[] = []
@@ -47,7 +47,7 @@ export async function registerAdvisorAgents(
       continue
     }
 
-    // followPrimary is deferred (SPEC §8.3) — do not register a fixed-model agent
+    // followPrimary is deferred — do not register a fixed-model agent
     if (advisor.followPrimary) {
       skipped.push({ advisor, reason: "follow_primary" })
       continue
@@ -90,7 +90,7 @@ export async function registerAdvisorAgents(
         agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
         // ProviderRequest is required by AgentV2Info but the host fills
         // defaults; we leave it as-is from the existing agent record.
-        // ponytail: request field is required by the type but host-initialized
+        // Request field is required by the type but host-initialized
       })
     }
   })
@@ -105,8 +105,8 @@ export async function registerAdvisorAgents(
 /**
  * Reload advisor agents after config change. Re-resolves the catalog and
  * re-applies the agent transform. Uses ctx.agent.reload() when available
- * (SPEC §8.3: "On config change, replay the agent transform and call
- * ctx.agent.reload()").
+ * (on config change, replay the agent transform and call
+ * ctx.agent.reload()).
  */
 export async function reloadAdvisorAgents(
   ctx: RuntimePluginContext,

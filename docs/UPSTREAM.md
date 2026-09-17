@@ -141,7 +141,7 @@ internally. The plugin transform just needs to expose the field.
 
 ---
 
-## 5. Stable Hook Naming
+## 4. Stable Hook Naming
 
 **Current gap:** The V2 plugin guide calls the mutable pre-dispatch hook
 `request`. The validated target exposes and invokes the mutable hook as
@@ -165,7 +165,7 @@ Update the docs to match the package.
 
 ---
 
-## 7. Root-Session Limitation Summary
+## 5. Root-Session Limitation Summary
 
 These proposals are ordered by impact on the advisor plugin:
 
@@ -174,16 +174,12 @@ These proposals are ordered by impact on the advisor plugin:
 | 1 | Child session lifecycle | High - removes root clutter, enables cleanup | Low (host-side only) |
 | 2 | Exact generation usage | High - removes estimates, enables cost tracking | Low (widen return type) |
 | 3 | Direct command callbacks | High - instant control commands | Medium (expose execute field) |
-| 5 | Stable hook naming | Low - cleanup, already works | Low (docs only) |
-
-> TUI companion proposals (custom message renderer slot, config write/apply API)
-> were dropped 2026-09-17 with the V1 TUI surface removal — the current 2.0.5 TUI
-> contract differs entirely (parent docs `opencode-v2-tui-plugin-contract-2.0.5.md`).
+| 4 | Stable hook naming | Low - cleanup, already works | Low (docs only) |
 
 ---
 
 ## Version Tracking
 
-- **Target:** OpenCode V2, package `@opencode-ai/plugin` >= 1.18.4
+- **Target:** OpenCode V2 (the plugin uses ambient local types; zero runtime package dependencies)
 - **Validated against:** commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
-- **Last updated:** 2026-07-30
+- **Last updated:** 2026-09-17

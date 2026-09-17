@@ -45,7 +45,7 @@ but cannot be implemented until the OpenCode V2 plugin API is extended.
 | Session cleanup | no `session.remove` in plugin API | UPSTREAM section 1 |
 | Exact generation usage | `generate` returns text only | UPSTREAM section 2 |
 | Generation cost attribution | no cost in generate result | UPSTREAM section 2 |
-| Hook name stability | `request` vs `context` divergence | UPSTREAM section 5 |
+| Hook name stability | `request` vs `context` divergence | UPSTREAM section 4 |
 
 ---
 
@@ -131,20 +131,16 @@ default and the only verified-safe configuration.
 
 ---
 
-
----
-
 ## Deferred (Accepted Config, Not Runtime)
 
 | Capability | Status | Notes |
 |---|---|---|
-| `followPrimary` | deferred | Parsed and mutually exclusive with `model`; agents skipped with reason `follow_primary` until model-specific session reuse is proven (SPEC §8.3) |
+| `followPrimary` | deferred | Parsed and mutually exclusive with `model`; agents skipped with reason `follow_primary` until model-specific session reuse is proven |
 | `WATCHDOG.yml` roster | deferred Phase 2 | `src/roster.ts` exists but is not imported by the runtime. Requires `yaml` package when wired. See [WATCHDOG.md](./WATCHDOG.md) |
 | WATCHDOG.md `@path` imports | deferred Phase 2 | Discovery walks files; import expansion not applied |
 
 ## Version Tracking
 
 - **Plugin version:** 0.1.0
-- **Target types:** hand-written ambient `src/types.ts` (zero-dep; host surface validated on OpenCode v2.0.5 — `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). The historical `@opencode-ai/plugin` 1.18.4 (V1 line) devDependency was removed 2026-09-17.
-- **Validated against:** commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
+- **Target types:** hand-written ambient `src/types.ts` (zero runtime dependencies; `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). Plugin loading live-verified on opencode v2.0.5 (serve probe, 2026-09-17); agent/context-hook host surfaces not live-verified on every build.
 - **Last updated:** 2026-09-17

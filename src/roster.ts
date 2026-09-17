@@ -9,7 +9,7 @@
  * Tool grants are VALIDATION-ONLY in this release.  Any non-empty or
  * tool list is recorded as unsupported; the caller decides
  * whether to error or warn.  The initial release grants no workspace
- * tools (SPEC section 4.4 / section 28).
+ * tools.
  *
  * Unknown keys and malformed values produce path-specific diagnostics;
  * there is no silent fallback.

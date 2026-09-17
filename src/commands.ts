@@ -2,7 +2,7 @@ import type { PluginContext } from "./types.js"
 
 /**
  * Register optional prompt-template commands. V2 command transforms are prompt
- * templates, not direct callbacks (SPEC §19.1). These commands instruct the
+ * templates, not direct callbacks. These commands instruct the
  * primary model to call the corresponding advisor tool.
  *
  * Commands do not mutate enable/disable state — they are passive dispatch helpers.

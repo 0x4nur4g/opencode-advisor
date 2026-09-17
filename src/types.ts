@@ -3,7 +3,7 @@
  *
  * Server surface: written for the v2.0.5 runtime-verified shape — `ctx.model`
  * and `ctx.provider` are the split catalog surfaces and `ctx.catalog` is gone
- * (2.0.4+; workspace doc `opencode-v2-model-surface-2.0.4.md`). The session /
+ * (opencode 2.0.4+). The session /
  * event / tool extension APIs are host-injected and were never typed for our
  * import specifiers in the published packages.
  *

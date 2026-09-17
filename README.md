@@ -24,7 +24,7 @@ Native OpenCode V2 advisor/watchdog plugin. Attaches passive reviewer personas t
 }
 ```
 
-Works on any machine with git access once the repository is pushed; pin a commit with `github:0x4nur4g/opencode-advisors-v2#<commit>`.
+Works on any machine with git access; pin a commit with `github:0x4nur4g/opencode-advisors-v2#<commit>` (or track the default branch with `github:0x4nur4g/opencode-advisors-v2#main`).
 
 **Local checkout:**
 
@@ -33,16 +33,36 @@ bun install          # dev dependencies only
 ```
 
 ```jsonc
-{ "package": "/path/to/opencode-advisors-v2" }
+{
+  "plugins": [
+    { "package": "/absolute/path/to/opencode-advisors-v2", "options": { "enabled": true } }
+  ]
+}
 ```
 
-The plugin ships a TypeScript source entry (`exports` → `src/index.ts`) and loads without a build step; `bun run build` remains available as optional local tooling.
+The plugin loads from TypeScript source with no build step: the OpenCode
+directory loader resolves the repo-root `index.ts` (a 3-line re-export of
+`src/index.ts`), with `package.json` beside it as the loader requires. The
+`exports` field points tooling and import consumers at the same root
+`index.ts`; `bun run build` remains available as optional local tooling.
 
 The plugin is **disabled unless `enabled: true`** is set. There is no implicit activation from a sidecar config file.
 
+## Compatibility
+
+OpenCode v2 line only — v1 is not supported.
+
+Status: **experimental** (v0.1.0). The plugin is written against the v2 plugin
+API; plugin loading is live-verified on opencode v2.0.5 (serve probe,
+2026-09-17), and the raw `{ id, setup }` object-export contract it uses has
+been verified from the beta line (beta-18286) through v2.0.5. Some host
+surfaces the plugin relies on (agent transform on plugin-defined agents, the
+session context hook) are not live-verified on every runtime build — pin a
+commit for stability.
+
 ## Configuration
 
-See `SPEC.md` for the full configuration reference. Key options:
+Key options (the full option set is defined in `src/options.ts`):
 
 | Key | Default | Notes |
 |---|---|---|
@@ -67,21 +87,24 @@ bun test
 ## API Exports
 
 ```ts
-import { parseOptions, resolveEffectiveModel } from "opencode-advisors-v2"
+import plugin, { parseOptions, AdvisorRuntime } from "opencode-advisors-v2"
 ```
 
+The root `index.ts` re-exports all three from `src/index.ts`.
+
+- `default` — the plugin object `{ id: "opencode.advisors", setup }`; this is what the loader registers
 - `parseOptions(raw)` — strict validation; throws on unknown keys, out-of-range values, malformed model refs
-- `resolveEffectiveModel(advisor, defaultModel?)` — returns `{ ref?, provenance }` where provenance is `"persona-override" | "advisor-default" | "follow-primary" | "no-model"`
+- `AdvisorRuntime` — runtime class for lifecycle, event consumption, and status (embedding/advanced use)
 
 ### Deferred
 
-- `followPrimary: true` is accepted in config but advisors using it are skipped until model-specific session reuse is proven (SPEC §8.3).
+- `followPrimary: true` is accepted in config but advisors using it are skipped until model-specific session reuse is proven.
 - `WATCHDOG.yml` roster discovery (`src/roster.ts`) is implemented but not wired into the runtime (Phase 2).
 
 ## Privacy
 
-A cross-provider advisor means your transcript data reaches another provider. The plugin never sends binaries, redacts secrets before dispatch, and never logs full prompts by default. See `SPEC.md` §21 for the full security posture.
+A cross-provider advisor means your transcript data reaches another provider. The plugin skips binary content, applies best-effort pattern-based redaction (API keys, tokens, env-var assignments) before dispatch, and does not log full prompts by default.
 
 ## Known Limitation
 
-Advisor sessions are created as root sessions because the exposed V2 plugin `create` omits `parentID` and `title`. Deterministic session IDs prevent unbounded duplication. Upstream child-session support is the intended fix (SPEC §22.1).
+Advisor sessions are created as root sessions because the exposed V2 plugin `create` omits `parentID` and `title`. Deterministic session IDs prevent unbounded duplication. Upstream child-session support is the intended fix.

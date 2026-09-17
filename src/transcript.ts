@@ -207,7 +207,7 @@ export function renderTranscript(
   }
 
   const result = parts.join("\n")
-  // Hard final bound: truncation marker is included in the limit (SPEC §8.2 / §12).
+  // Hard final bound: truncation marker is included in the limit.
   const marker = "[...truncated...]"
   if (result.length > maxChars) {
     if (maxChars <= marker.length) return marker.slice(0, maxChars)
@@ -247,7 +247,7 @@ export function renderCanonicalTranscript(
     const text = typeof msg.text === "string" ? msg.text : ""
     const content = typeof msg.content === "string" ? msg.content : ""
 
-    // Skip advisory messages (SPEC §12: exclude plugin advisories).
+    // Skip advisory messages (exclude plugin advisories).
     if (isAdvisoryMessage(text) || isAdvisoryMessage(content)) continue
 
     // Skip binary/provider-state content.

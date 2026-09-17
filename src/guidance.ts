@@ -13,7 +13,7 @@ const MAX_FILE_SIZE = 256 * 1024
  *   2. From project root → session directory (descending)
  *   3. Optionally OMP paths (~/.config/omp/WATCHDOG.md)
  *
- * MVP (SPEC §9): `@path`/`@import` lines are NOT expanded — they remain
+ * MVP: `@path`/`@import` lines are NOT expanded — they remain
  * literal text in the returned guidance (expansion is Phase 2, where it
  * needs containment, realpath, and aggregate-budget guarantees). Bounds
  * file size, handles sessionDir outside project root safely, and only
@@ -34,7 +34,7 @@ export async function discoverWatchdog(
 
   // Walk from project root toward sessionDir (broad-to-specific).
   // If sessionDir is outside root, stop at root — never walk outside
-  // the project root (SPEC §9).
+  // the project root.
   const dirs: string[] = [root]
   if (isWithin(root, dir)) {
     let current = dir
@@ -84,7 +84,7 @@ export async function discoverWatchdog(
     blocks.push(
       `<review-attention source="${escapeXml(rel)}">\n${escapeXml(content.trim())}\n</review-attention>`,
     )
-    // `@path`/`@import` lines are deliberately NOT expanded (SPEC §9 MVP):
+    // `@path`/`@import` lines are deliberately NOT expanded (MVP):
     // they stay as literal text inside the escaped block. Expansion is Phase 2.
   }
 

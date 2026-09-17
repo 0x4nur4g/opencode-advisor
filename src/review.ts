@@ -71,7 +71,7 @@ export function parseResponseStructured(text: string): ReviewOutcome {
     parsed = JSON.parse(raw)
   } catch {
     // Single tolerance: extract the first balanced top-level object
-    // from a short fence/preamble (SPEC §13).
+    // from a short fence/preamble.
     const extracted = extractFirstTopLevelObject(trimmed)
     if (!extracted) return { kind: "malformed", reason: "no JSON object found" }
     raw = extracted
@@ -109,7 +109,7 @@ export function parseResponseStructured(text: string): ReviewOutcome {
       return { kind: "malformed", reason: "note is empty" }
     }
     if (note.length > 600) {
-      // Reject, do not truncate (SPEC §13)
+      // Reject, do not truncate
       return { kind: "malformed", reason: `note too long (${note.length} > 600)` }
     }
 
@@ -119,7 +119,7 @@ export function parseResponseStructured(text: string): ReviewOutcome {
         return { kind: "malformed", reason: "evidence is not a string" }
       }
       if (obj.evidence.length > 600) {
-        // Reject, do not truncate (SPEC §13)
+        // Reject, do not truncate
         return { kind: "malformed", reason: `evidence too long (${obj.evidence.length} > 600)` }
       }
       evidence = obj.evidence

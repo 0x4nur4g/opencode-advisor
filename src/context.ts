@@ -104,7 +104,7 @@ export interface ResolvedModel {
  * their presence at setup time and surfaces a clear error if they are missing,
  * avoiding the need for a broad `as unknown as` cast at every call site.
  *
- * SPEC §7.1: "Implementation must target the installed package types, hide
+ * Design rule: "Implementation must target the installed package types, hide
  * registration behind one adapter, fail compilation on API change, and
  * smoke-test the actual release."
  */
@@ -115,7 +115,7 @@ export function ctx(c: PluginContext): RuntimePluginContext {
     throw new Error(
       "opencode.advisors: host is missing ctx.session (beta API). " +
       "This plugin requires OpenCode V2 with the session plugin extension. " +
-      "Check that your OpenCode version matches the pinned commit in SPEC.md §0."
+      "Check that your OpenCode version supports the session plugin extension."
     )
   }
   const s = session as Record<string, unknown>
@@ -228,7 +228,7 @@ function ingestProviderList(providers: Map<string, ProviderSnapshot>, draft: unk
  * both surfaces expose the provider namespace as `draft.provider`, so the same
  * read body serves both. Verified on 2.0.5: `ctx.catalog` is undefined.
  *
- * SPEC §8.3: "If the installed promise catalog only exposes transform rather
+ * Design rule: "If the installed promise catalog only exposes transform rather
  * than get, implement a transform snapshot adapter instead of inventing APIs."
  */
 export async function snapshotCatalog(c: PluginContext): Promise<CatalogSnapshot> {

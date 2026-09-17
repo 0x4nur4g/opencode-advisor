@@ -12,7 +12,7 @@ import type { ParsedOptions } from "./options.js"
 const plugin: Plugin = {
   id: "opencode.advisors",
   setup: async (pluginCtx: PluginContext) => {
-    // ── Validate host capabilities before any registration (SPEC §24) ──────
+    // ── Validate host capabilities before any registration ─────────────────
     // ctx() performs runtime shape assertions on the beta session/event/tool
     // APIs. If the host is missing required capabilities, it throws a clear
     // error before any partial registration occurs.
@@ -33,7 +33,7 @@ const plugin: Plugin = {
       return
     }
 
-    // Disabled or empty roster is a no-op (SPEC §8.2)
+    // Disabled or empty roster is a no-op
     if (!options.enabled) return
     if (options.advisors.length === 0) return
 
@@ -52,8 +52,8 @@ const plugin: Plugin = {
     const controller = new AbortController()
     const runtime = new AdvisorRuntime(context, options, controller.signal)
 
-    // getDump wraps getStatus for the advisor_dump tool (SPEC §19.1).
-    // ponytail: standalone function to avoid extending the runtime class.
+    // getDump wraps getStatus for the advisor_dump tool.
+    // Standalone function to avoid extending the runtime class.
     const getDump = (sessionID?: string, raw?: boolean): unknown => {
       const status = runtime.getStatus(sessionID)
       if (!raw) return status
@@ -69,7 +69,7 @@ const plugin: Plugin = {
     let agentResult: AdvisorRegistrationResult | null = null
 
     try {
-      // Register advisor agents (SPEC §10.1: hidden, deny-all, model resolved)
+      // Register advisor agents (hidden, deny-all, model resolved)
       agentResult = await registerAdvisorAgents(context, options)
       disposers.push(agentResult)
 
@@ -80,7 +80,7 @@ const plugin: Plugin = {
         } else if (skip.reason === "unresolved_variant") {
           console.warn(`[opencode.advisors] Skipped "${skip.advisor.name}": model variant not found in catalog`)
         } else if (skip.reason === "follow_primary") {
-          console.warn(`[opencode.advisors] Skipped "${skip.advisor.name}": followPrimary is deferred until model-specific session reuse is proven (SPEC §8.3)`)
+          console.warn(`[opencode.advisors] Skipped "${skip.advisor.name}": followPrimary is deferred until model-specific session reuse is proven`)
         }
       }
 
@@ -90,22 +90,22 @@ const plugin: Plugin = {
         return
       }
 
-      // Register context hook for request isolation (SPEC §10.3)
+      // Register context hook for request isolation
       const hook = await context.session.hook("context", (event) => runtime.onContext(event))
       disposers.push(hook)
 
-      // Register tools (SPEC §19.1)
+      // Register tools
       const tools = await registerAdvisorTools(context, runtime, getDump)
       disposers.push(tools)
 
-      // Register optional prompt-template commands (SPEC §19.1)
+      // Register optional prompt-template commands
       const commands = await registerAdvisorCommands(pluginCtx)
       disposers.push(commands)
 
       // Start event consumption (background, never awaited)
       const events = runtime.consumeEvents(context.event.subscribe(), controller.signal)
 
-      // ── Teardown: deterministic abort/stop/dispose (SPEC §24) ────────────
+      // ── Teardown: deterministic abort/stop/dispose ───────────────────────
       return async () => {
         controller.abort()
         await runtime.stopEvents()
@@ -113,7 +113,7 @@ const plugin: Plugin = {
         await cleanup(disposers, controller, runtime)
       }
     } catch (err) {
-      // Clean up all partial registrations on failure (SPEC §24)
+      // Clean up all partial registrations on failure
       controller.abort()
       try { await runtime.stopEvents() } catch { /* best-effort */ }
       await cleanup(disposers, controller, runtime)

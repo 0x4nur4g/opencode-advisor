@@ -98,11 +98,11 @@ Current OMP can broaden a persona's grant through `WATCHDOG.yml`, including
 mutating tools. That grant bypasses the primary approval wrapper and is
 explicitly dangerous. This V2 plugin intentionally starts with transcript-only
 review. A later read-only investigation mode requires clean child-session
-lifecycle and verified permission behavior (SPEC section 4.4).
+lifecycle and verified permission behavior.
 
 ## @path Imports
 
-**NOT expanded in the MVP (Phase 2).** SPEC §9: the MVP omits `@path`
+**NOT expanded in the MVP (Phase 2).** The MVP omits `@path`
 imports and YAML roster parsing.
 
 - Lines matching `@path/to/file` (or the `@import` alias) at the start of a
@@ -176,8 +176,7 @@ This produces `unsupportedTools: ["read", "write", "bash", "edit"]` on the
 - `WATCHDOG.yml` files are read locally and are not uploaded as files.
 - Instruction text from WATCHDOG.md files is included in the
   reviewer prompt and therefore sent to the advisor model provider. In the
-  MVP it is also redacted for secret-like patterns before provider dispatch
-  (SPEC §15/§21).
+  MVP it is also redacted for secret-like patterns before provider dispatch.
 - Tool grants are **not applied** in this release. The reviewer has no
   workspace tool access.
 - WATCHDOG.md discovery never walks outside the project root toward the
@@ -235,19 +234,20 @@ export interface DiscoveredRoster {
 
 ## Integration Notes
 
-### Required Dependency
+### Dependency Stance
 
-The `yaml` package (v2.9.0+ tested) is used for YAML parsing. It is **not** a
-direct dependency of the MVP package because roster discovery is deferred and
-unreachable from the published entrypoints. When wiring Phase 2:
+The `yaml` package (^2.9.0) is a direct **devDependency** in `package.json`,
+imported only by `src/roster.ts`; no other module imports it. Because
+`src/roster.ts` is not imported from `src/index.ts`, `src/runtime.ts`, or any
+other live entrypoint, the shipped plugin entry has zero runtime
+dependencies. When wiring Phase 2, it will need to move to a runtime
+dependency:
 
 ```bash
 bun add yaml
 ```
 
 The import is isolated in `src/roster.ts` - no other module imports `yaml`.
-Typecheck of `src/roster.ts` still resolves `yaml` via the hoisted transitive
-copy from the lockfile when present locally.
 
 ### Runtime Wiring (NOT YET CONNECTED)
 

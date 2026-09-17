@@ -2,3 +2,7 @@ node_modules/
 .omo/
 *.tsbuildinfo
 dist/
+.env*
+*.bak
+service.json
+.DS_Store

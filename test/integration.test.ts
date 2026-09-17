@@ -388,7 +388,7 @@ describe("discoverWatchdog", () => {
   })
 
   it("keeps @path lines literal and does not expand imports (MVP)", async () => {
-    const root = await mkdtemp(join("/tmp/opencode", "adv-imp-"))
+    const root = await mkdtemp(join(tmpdir(), "opencode-advisors-test-adv-imp-"))
     try {
       const target = join(root, "secret.md")
       await writeFile(target, "IMPORT_MARKER_secret_target_content\n")
@@ -987,7 +987,7 @@ describe("AdvisorRuntime freeze prevention", () => {
   it("onContext never throws into the host when event.sessionID getter throws", async () => {
     // Malformed host events must not reject through the hook into the host —
     // even the field reads before the internal try (isAdvisorSession) are
-    // contained (SPEC §10.5).
+    // contained.
     const c = mockCtx()
     const opts = parseOptions({
       enabled: true,
@@ -1043,7 +1043,7 @@ describe("AdvisorRuntime freeze prevention", () => {
 
   it("onContext never throws into the host on a malformed advisory event (messages undefined)", async () => {
     // The advisory isolation branch runs before the fingerprint try; a missing
-    // messages array must still not reject into the host (SPEC §10.5).
+    // messages array must still not reject into the host.
     const { deterministicSessionID } = await import("../src/options.js")
     const advisorID = deterministicSessionID("/project", undefined, "opencode.advisors", "skeptic")
     const c = mockCtx()
@@ -1056,7 +1056,7 @@ describe("AdvisorRuntime freeze prevention", () => {
     // Register the advisor session directly (test-only seam) so the event
     // takes the advisory isolation branch.
     ;(runtime as unknown as { advisorSessions: Set<string> }).advisorSessions.add(advisorID)
-    // Fail-closed (SPEC §10.3): a non-array `messages` must not leave system
+    // Fail-closed: a non-array `messages` must not leave system
     // mutated while messages/tools are not — isolation is assigned atomically
     // after computing the (empty) filtered array.
     const event = {
@@ -1204,7 +1204,7 @@ describe("advisor session location gating", () => {
   }
 
   it("does not create advisor sessions before session location resolves", async () => {
-    const tmpDir = await mkdtemp(join("/tmp/opencode", "adv-loc-a-"))
+    const tmpDir = await mkdtemp(join(tmpdir(), "opencode-advisors-test-adv-loc-a-"))
     try {
       let resolveGet!: (v: Record<string, unknown>) => void
       const pendingGet = new Promise<Record<string, unknown>>((res) => {
@@ -1558,7 +1558,7 @@ describe("dispatch-path secret redaction", () => {
 
     // Seed the watchdog cache via the test-only private-access seam so the
     // dispatched guidance carries a secret that must be redacted before
-    // provider dispatch (SPEC §15/§21).
+    // provider dispatch.
     const RAW_GUIDE_KEY = "sk-GUIDEFAKEKEY9876543210zyxwvu"
     const rt = (runtime as unknown as { primaries: Map<string, { watchdogCache: string | null | undefined }> })
       .primaries.get(sessionID)!

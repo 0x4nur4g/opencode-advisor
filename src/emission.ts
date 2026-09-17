@@ -46,7 +46,7 @@ export function createEmissionState(maxDedupeEntries = 4096): EmissionState {
   }
 }
 
-// ── Hazard quarantine (SPEC §15) ─────────────────────────────────────────────
+// ── Hazard quarantine ─────────────────────────────────────────────
 //
 // A small provenance-aware hazard list.  Output-only destructive/override/tool-use
 // directives are blocked unless the evidence string contains matching source context.
@@ -80,7 +80,7 @@ function checkHazardQuarantine(note: string, evidence?: string): string | null {
     if (pattern.test(note)) {
       // If evidence carries matching source context, allow it
       if (evidence && pattern.test(evidence)) continue
-      // ponytail: generic reason label only — hazardous text excluded from reason
+      // Generic reason label only — hazardous text excluded from reason
       return "output-only directive without matching source provenance"
     }
   }
@@ -198,7 +198,7 @@ export interface DeliveryDecision {
 }
 
 /**
- * Delivery matrix (SPEC §16):
+ * Delivery matrix:
  * | State            | nit   | concern | blocker              |
  * | Running          | queue | steer   | steer                |
  * | Idle terminal    | queue | queue   | steer (optional wake)|
@@ -247,7 +247,7 @@ export function decideDelivery(
   return { resume: true, deliver: true, steer: true }
 }
 
-/** Cooldown arms only after an actual concern/blocker steer (SPEC §16). */
+/** Cooldown arms only after an actual concern/blocker steer. */
 export function shouldArmCooldown(decision: DeliveryDecision): boolean {
   return decision.steer
 }

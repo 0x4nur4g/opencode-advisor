@@ -24,7 +24,7 @@ or
 Limits: note 1..600 chars, evidence 0..600 chars. "action":"silence" is the only valid no-finding output.`
 
 /**
- * Assemble the reviewer prompt in SPEC §12 order:
+ * Assemble the reviewer prompt in this order:
  *   1. Base policy
  *   2. Primary context (when supplied)
  *   3. WATCHDOG guidance
@@ -75,7 +75,7 @@ export function buildReviewerPrompt(
 
   // ── 3. WATCHDOG guidance (already escaped <review-attention> XML) ──
   if (watchdogGuidance) {
-    // Secrets redacted before provider dispatch (SPEC §15/§21) — guidance
+    // Secrets redacted before provider dispatch — guidance
     // comes from local WATCHDOG.md files and must not leak credentials
     // into the reviewer model's request.
     parts.push(redactSecrets(watchdogGuidance))
@@ -87,7 +87,7 @@ export function buildReviewerPrompt(
   }
 
   // ── Session update (escaped data) ──
-  // Transcript is data — escape delimiters so content cannot break the envelope (SPEC §12).
+  // Transcript is data — escape delimiters so content cannot break the envelope.
   parts.push(`<session-update state="${state}">\n${escapeXml(sessionUpdate)}\n</session-update>`)
 
   parts.push("Return exactly one JSON object.")

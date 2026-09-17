@@ -257,7 +257,7 @@ function requireBool(val: unknown, path: string): boolean {
  *   `enabled: true` is present in the OpenCode config.
  */
 export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOptions {
-  // SPEC §8.2: disabled unless enabled: true.
+  // Disabled unless enabled: true.
   // No implicit activation from a sidecar config file.
   const options = raw as Record<string, unknown>
 
