@@ -29,7 +29,7 @@ OpenCode server process and handles all advisor review logic.
 | Failure/backpressure | implemented retry, drop, halt | 3-attempt retry, 3-cycle halt |
 | Health state machine | implemented disabled->ready->running->halted | Quota classification, health notices |
 | Estimated usage | implemented char/4 tokens | Labeled as estimates |
-| Tools: status/review/reset/dump | implemented `advisor_status`, `advisor_review_now`, `advisor_reset`, `advisor_dump`. | Codemode tools, accessible via LLM |
+| Commands: status/reset | implemented direct callback commands | `advisor-status` and `advisor-reset` read/mutate in-memory runtime state and deliver a notification via `ctx.session.synthetic`; notifications posted `resume:false` (recorded without scheduling execution — zero generation on invocation); zero model generation, no tool call. No model-callable tools |
 | Model resolution | implemented precedence: per-advisor > default > no_model | `followPrimary` accepted in config but deferred (skipped as follow_primary). Unresolved model = no_model, not silent fallback |
 
 ---
@@ -127,7 +127,11 @@ disabled** in the current release.
 
 Advisors are **transcript-only reviewers**. They observe completed primary
 model steps and emit notes. They have zero tools. This is the safest
-default and the only verified-safe configuration.
+default and the only verified-safe configuration. The plugin likewise
+registers no model-callable advisor tools: its only controls are the
+`advisor-status` and `advisor-reset` administrative commands, which read or
+mutate in-memory state and post synthetic notifications without any model
+generation.
 
 ---
 
@@ -143,4 +147,4 @@ default and the only verified-safe configuration.
 
 - **Plugin version:** 0.1.0
 - **Target types:** hand-written ambient `src/types.ts` (zero runtime dependencies; `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). Plugin loading live-verified on opencode v2.0.5 (serve probe, 2026-09-17); agent/context-hook host surfaces not live-verified on every build.
-- **Last updated:** 2026-09-17
+- **Last updated:** 2026-09-18

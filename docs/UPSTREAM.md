@@ -4,7 +4,7 @@ Implementation-ready proposals for OpenCode V2 plugin API improvements
 needed for full advisor functionality. Each proposal includes the current
 gap, the concrete API change, and the impact on the advisor plugin.
 
-Status: **proposed** - targeting OpenCode V2 post-beta.
+Status: **mixed** — section 3 shipped; sections 1, 2, 4 proposed.
 
 ---
 
@@ -94,50 +94,59 @@ widened to include this data.
 
 ---
 
-## 3. Direct Command Callbacks
+## 3. Direct Command Callbacks — Shipped
 
-**Current gap:** V2 command transforms are static prompt templates.
-`/advisor status` cannot return live data without invoking an LLM.
-The advisor plugin must expose tools (`advisor_status`) that cost a
-model turn to call.
-
-**Proposed API:**
+**Shipped reality:** the command transform already accepts direct callback
+commands, and the advisor plugin uses that form for its two administrative
+controls:
 
 ```ts
-// Command registration with direct execution
-ctx.command.transform((commands) => {
-  commands.update("advisor-status", (cmd) => {
-    cmd.description = "Show advisor status"
-    cmd.slash = { name: "advisor-status" }
-    // NEW: direct handler that returns output without LLM invocation
-    cmd.execute = async (input: { sessionID: string }) => {
-      return {
-        content: [{ type: "text", text: formatStatus(input.sessionID) }],
-      }
-    }
+ctx.command.transform((draft) => {
+  draft.add({
+    name: "advisor-status",
+    description: "Show advisor status: active advisors, models, health, queue depth",
+    execute: async (context) => {
+      // read in-memory runtime state for context.sessionID
+      // then deliver a deterministic notification (no model turn):
+      await ctx.session.synthetic({ sessionID, text, description: "advisor-status", resume: false })
+    },
   })
-})
-
-// Or: add a separate command.execute hook
-ctx.command.hook("execute", (event) => {
-  if (event.command === "advisor-status") {
-    event.handled = true
-    event.output = formatStatus(event.sessionID)
-  }
 })
 ```
 
-**Impact on advisor plugin:**
-- `/advisor status` returns live data instantly
-- `/advisor on|off` toggles enablement without a model call
-- `/advisor dump` shows bounded updates without LLM invocation
-- `/advisor configure` opens the roster editor directly
-- Removes the need for tool-based workarounds (`advisor_status` tool)
-- Reduces cost and latency for control commands
+`advisor-status` and `advisor-reset` read or mutate in-memory runtime state
+synchronously, then post a bounded, deterministic notification via
+`ctx.session.synthetic`. They never call `session.generate`, never create
+sessions, and never post instruction text. Reviews themselves stay fully
+passive: session hooks observe context, updates drain at thresholds, and
+advisory notes arrive as synthetic messages. The commands are administrative
+controls, not a review trigger, and no model-callable advisor tools exist.
 
-**Implementation note:** The command system at
-`packages/core/src/command/` already supports `execute` handlers
-internally. The plugin transform just needs to expose the field.
+**Superseded proposal (2026-07-24 era):** earlier planning assumed command
+transforms were static prompt templates, that a slash command could not return
+live data without an LLM, and that the plugin therefore had to expose an
+`advisor_status` tool costing a model turn to call. It proposed a
+`commands.update` mutator whose handler *returns* content, plus a
+`command.hook("execute")` event surface. Both are superseded: the callback
+command form above is already shipped, and command `execute` return values are
+not a documented output channel, so the plugin delivers output through
+synthetic messages instead.
+
+**Impact on advisor plugin (shipped):**
+- Status and reset answer instantly from in-memory state, with no model cost
+- The command surface is the only control path; no tools are registered
+- Proposed `commands.update`, return-content, and `command.hook("execute")`
+  surfaces are not needed and are not part of the plan
+
+**Implementation note:** see `src/commands.ts` for the shipped registration.
+
+**Non-generating delivery:** command invocations run only the plugin callback —
+no host-side prompt or wake is issued by the command path. `ctx.session.synthetic`
+schedules session execution unless `resume: false` is passed, so all command
+notifications post `resume: false` (the same pattern the host TUI uses for its
+own non-generating notes). The earlier observation of an "extra agent run" after
+a command invocation is attributable to default-resume synthetic acks waking the
+session, not to the command path.
 
 ---
 
@@ -173,7 +182,7 @@ These proposals are ordered by impact on the advisor plugin:
 |---|----------|--------|------------|
 | 1 | Child session lifecycle | High - removes root clutter, enables cleanup | Low (host-side only) |
 | 2 | Exact generation usage | High - removes estimates, enables cost tracking | Low (widen return type) |
-| 3 | Direct command callbacks | High - instant control commands | Medium (expose execute field) |
+| 3 | Direct command callbacks | Shipped — status/reset run without an LLM | Low (callback form already available) |
 | 4 | Stable hook naming | Low - cleanup, already works | Low (docs only) |
 
 ---
@@ -182,4 +191,4 @@ These proposals are ordered by impact on the advisor plugin:
 
 - **Target:** OpenCode V2 (the plugin uses ambient local types; zero runtime package dependencies)
 - **Validated against:** commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
-- **Last updated:** 2026-09-17
+- **Last updated:** 2026-09-18

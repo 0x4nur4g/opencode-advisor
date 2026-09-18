@@ -195,14 +195,14 @@ If any step fails, **do not** create a legacy file-plugin shim. Fix the failure 
 
 ## Plugin is `active` but no advisor agents or commands appear
 
-Symptom: the plugin reports `active`, but the `advisor-status`, `advisor-review`,
-and `advisor-reset` commands are missing and no advisor agent is registered.
+Symptom: the plugin reports `active`, but the `advisor-status` and
+`advisor-reset` commands are missing and no advisor agent is registered.
 
 Cause: every advisor needs a resolvable model reference at setup. The catalog
 snapshot reads the provider list first, and that list omits config-defined
 providers entirely and can lag models populated after plugin setup (for example
 models added by a discovery plugin). Unresolved references skip the advisor, and
-setup stops before registering agents, the session hook, tools, and commands.
+setup stops before registering agents, the session hook, and commands.
 
 Fix behavior: when the provider-list snapshot cannot resolve a configured
 reference, the plugin retries the direct model lookup on a bounded window
@@ -241,3 +241,5 @@ Check, in order:
 
 - 2026-07-27: Initial doc. Recorded incident where `advisors-v2.ts` shim pointed at unbuilt `.ts` source, causing `Failed to drain Session` crashes and silent chat failure. Fix: remove shim, build plugin before re-adding.
 - 2026-09-18: Model-resolution fallback. The provider-list snapshot omits config-defined providers and can lag models populated after setup; configured references it cannot resolve are now retried via direct draft reads on a bounded window (fresh transform registrations with backoff, up to 20 s). Late-populated models now register, unreachable models still skip safely, and every transform registration is disposed so hot-reloaded setups do not accumulate them.
+- 2026-09-18: Passive-only review surface. Removed the manual review command and all model-callable advisor tools; reviews are strictly automated. `advisor-status` and `advisor-reset` are direct administrative commands that read or mutate in-memory runtime state and post synthetic notifications with zero model generation.
+- 2026-09-18: Zero-wake command notifications. Command notifications now post `resume:false` — command invocation is proven zero-wake (no model execution scheduled).

@@ -11,8 +11,8 @@ import { discoverWatchdog } from "../src/guidance.js"
 import { escapeXml } from "../src/prompt.js"
 import { runReview } from "../src/review.js"
 import { registerAdvisorAgents } from "../src/agents.js"
-import { registerAdvisorTools } from "../src/tools.js"
-import type { RuntimePluginContext, ToolExecuteContext } from "../src/context.js"
+import { registerAdvisorCommands } from "../src/commands.js"
+import type { RuntimePluginContext } from "../src/context.js"
 
 function mockCatalog() {
   return {
@@ -76,10 +76,6 @@ function mockCtx(overrides?: Partial<RuntimePluginContext>): RuntimePluginContex
     },
     agent: {
       transform: async () => ({ dispose: async () => {} }),
-    },
-    tool: {
-      transform: async () => ({ dispose: async () => {} }),
-      hook: async () => ({ dispose: async () => {} }),
     },
     catalog: mockCatalog(),
     ...overrides,
@@ -219,7 +215,7 @@ describe("AdvisorRuntime", () => {
     expect(emitted).toBe(1)
   })
 
-  it("creates advisor sessions on first review via reviewNow", async () => {
+  it("creates advisor sessions on first review via the automatic pipeline", async () => {
     const createCalls: string[] = []
     const options = parseOptions({
       enabled: true,
@@ -833,22 +829,6 @@ describe("registration teardown", () => {
     expect(disposed).toBe(true)
   })
 
-  it("registerAdvisorTools returns a disposer that runs", async () => {
-    let disposed = false
-    const c = mockCtx({
-      tool: {
-        transform: async () => ({ dispose: async () => { disposed = true } }),
-        hook: async () => ({ dispose: async () => {} }),
-      },
-    } as any)
-    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
-    const runtime = new AdvisorRuntime(c, opts)
-    const reg = await registerAdvisorTools(c, runtime, (id) => runtime.getStatus(id))
-    expect(typeof reg.dispose).toBe("function")
-    await reg.dispose()
-    expect(disposed).toBe(true)
-  })
-
   it("every registration disposer runs when plugin teardown is invoked", async () => {
     const { default: pluginWrapped } = await import("../src/index.js")
     const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
@@ -868,10 +848,6 @@ describe("registration teardown", () => {
         interrupt: async () => {},
       },
       agent: { transform: async () => ({ dispose: async () => { disposeCalls.push("agents") } }) },
-      tool: {
-        transform: async () => ({ dispose: async () => { disposeCalls.push("tools") } }),
-        hook: async () => ({ dispose: async () => {} }),
-      },
       catalog: mockCatalog(),
       command: { transform: async () => ({ dispose: async () => { disposeCalls.push("commands") } }) },
     } as any
@@ -880,7 +856,7 @@ describe("registration teardown", () => {
     expect(typeof teardown).toBe("function")
     await teardown!()
     expect(disposeCalls).toContain("agents")
-    expect(disposeCalls).toContain("tools")
+    expect(disposeCalls).toContain("commands")
     expect(disposeCalls).toContain("hook")
   })
 })
@@ -1326,89 +1302,183 @@ describe("advisor session location gating", () => {
   })
 })
 
-describe("advisor tools session binding", () => {
-  type ToolDef = {
+describe("administrative commands (status/reset)", () => {
+  type AdminCommand = {
     name: string
     description: string
-    input: Record<string, unknown>
-    execute: (input: Record<string, unknown>, execCtx: ToolExecuteContext) => Promise<{ output: Record<string, unknown>; content: Array<{ type: string; text: string }> }>
+    execute: (context: { sessionID?: string }) => void | Promise<void>
   }
 
-  function captureTools() {
-    const registered: Record<string, ToolDef> = {}
-    const transform = async (fn: (t: { add: (def: ToolDef) => void }) => void) => {
-      fn({ add: (def) => { registered[def.name] = def } })
+  /** Registered command surface mock: records command defs handed to draft.add. */
+  function captureCommands() {
+    const registered: Record<string, AdminCommand> = {}
+    const transform = async (fn: (draft: { add: (cmd: AdminCommand) => void }) => void) => {
+      fn({ add: (cmd) => { registered[cmd.name] = cmd } })
       return { dispose: async () => {} }
     }
     return { registered, transform }
   }
 
-  function spyRuntime() {
-    const calls: Array<{ fn: string; sessionID?: string }> = []
-    const runtime = {
-      getStatus: (id?: string) => { calls.push({ fn: "getStatus", sessionID: id }); return { id } },
-      reviewNow: async (id?: string) => { calls.push({ fn: "reviewNow", sessionID: id }); return `reviewed:${id}` },
-      reset: (id?: string) => { calls.push({ fn: "reset", sessionID: id }); return `reset:${id}` },
-    }
-    return { calls, runtime: runtime as unknown as AdvisorRuntime }
+  /** Recording session surface: proves commands never generate or create sessions. */
+  function adminCtx(transform: (fn: (draft: { add: (cmd: AdminCommand) => void }) => void) => Promise<{ dispose: () => Promise<void> }>) {
+    const generateCalls: unknown[] = []
+    const createCalls: unknown[] = []
+    const synthetics: Array<{ sessionID: string; text: string; description?: string; resume?: boolean }> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => {
+          createCalls.push(input ?? {})
+          return { id: input?.id ?? "ses_new" }
+        },
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: unknown) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async (input: { sessionID: string; text: string; description?: string; resume?: boolean }) => {
+          synthetics.push(input)
+        },
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+      command: { transform },
+    } as any)
+    return { c, generateCalls, createCalls, synthetics }
   }
 
-  const execCtxFor = (sessionID?: string) =>
-    ({ sessionID: sessionID ?? "ses_caller", agent: "default", assistantMessageID: "m1", toolCallID: "t1" }) as ToolExecuteContext
-
-  it("schemas do not expose sessionID and execute binds to execCtx.sessionID", async () => {
-    const { registered, transform } = captureTools()
-    const c = mockCtx({
-      tool: {
-        transform,
-        hook: async () => ({ dispose: async () => {} }),
-      },
-    } as any)
-    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
-    const { calls, runtime } = spyRuntime()
-    await registerAdvisorTools(c, runtime, (id) => ({ dumpOf: id }))
-    for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
-      expect(registered[name]).toBeDefined()
-      expect((registered[name].input.properties as Record<string, unknown>).sessionID).toBeUndefined()
+  /** Seed queued updates directly so status/reset have state to report/clear. */
+  function seedPending(runtime: AdvisorRuntime, sessionID: string, count = 1): void {
+    const rt = (runtime as unknown as { primaries: Map<string, { pending: unknown[] }> }).primaries.get(sessionID)!
+    for (let i = 0; i < count; i++) {
+      rt.pending.push({
+        assistantMessageIDs: [`m${i}`],
+        transcript: `step ${i}`,
+        state: "terminal",
+        sessionID,
+        agent: "default",
+        model: { id: "claude-sonnet-4-5", providerID: "anthropic" },
+      })
     }
+  }
 
-    // advisor_status
-    const statusRes = await registered["advisor_status"].execute({ sessionID: "ses_foreign" }, execCtxFor())
-    expect(calls[0]).toEqual({ fn: "getStatus", sessionID: "ses_caller" })
-    expect((statusRes.output as { status: { id?: string } }).status).toEqual({ id: "ses_caller" })
-
-    // advisor_review_now
-    const reviewRes = await registered["advisor_review_now"].execute({ sessionID: "ses_foreign" }, execCtxFor())
-    expect(calls[1]).toEqual({ fn: "reviewNow", sessionID: "ses_caller" })
-    expect(reviewRes.content[0].text).toBe("reviewed:ses_caller")
-
-    // advisor_reset
-    const resetRes = await registered["advisor_reset"].execute({ sessionID: "ses_foreign" }, execCtxFor())
-    expect(calls[2]).toEqual({ fn: "reset", sessionID: "ses_caller" })
-    expect(resetRes.content[0].text).toBe("reset:ses_caller")
-
-    // advisor_dump (raw param still accepted)
-    const dumpRes = await registered["advisor_dump"].execute({ raw: true }, execCtxFor())
-    expect((dumpRes.output as { dump: { dumpOf?: string } }).dump).toEqual({ dumpOf: "ses_caller" })
+  const adminOpts = () => parseOptions({
+    enabled: true,
+    defaultModel: "anthropic/claude-sonnet-4-5#medium",
+    advisors: [{ name: "Skeptic" }],
   })
 
-  it("returns no-session-context when execCtx.sessionID is missing or empty", async () => {
-    const { registered, transform } = captureTools()
-    const c = mockCtx({
-      tool: { transform, hook: async () => ({ dispose: async () => {} }) },
-    } as any)
-    const opts = parseOptions({ enabled: true, advisors: [{ name: "Skeptic" }] })
-    const { calls, runtime } = spyRuntime()
-    await registerAdvisorTools(c, runtime, (id) => ({ dumpOf: id }))
+  it("status command emits a notification without any generation", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    const sessionID = "ses_admin_status"
+    await seedPrimary(runtime, sessionID)
+    seedPending(runtime, sessionID)
+    await registerAdvisorCommands(c, runtime)
 
-    for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
-      const empty = await registered[name].execute({}, execCtxFor(""))
-      expect(empty.output).toEqual({ error: "no-session-context" })
-      const absent = await registered[name].execute({}, undefined as unknown as ToolExecuteContext)
-      expect(absent.output).toEqual({ error: "no-session-context" })
-      expect(absent.content[0].text).toContain(name)
+    await registered["advisor-status"].execute({ sessionID })
+
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
+    expect(synthetics).toHaveLength(1)
+    expect(synthetics[0].description).toBe("advisor-status")
+    expect(synthetics[0].resume).toBe(false)
+    const text = synthetics[0].text
+    expect(text).toContain("Skeptic")
+    expect(text).toContain("anthropic/claude-sonnet-4-5#medium")
+    expect(text).toContain("pending: 1")
+    expect(text).not.toMatch(/Please run|tool/)
+    // Reading status never drains the queue.
+    const status = runtime.getStatus(sessionID) as Record<string, unknown>
+    expect(status.pending).toBe(1)
+  })
+
+  it("reset command mutates state directly and confirms deterministically", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    const sessionID = "ses_admin_reset"
+    await seedPrimary(runtime, sessionID)
+    seedPending(runtime, sessionID, 2)
+    await registerAdvisorCommands(c, runtime)
+
+    await registered["advisor-reset"].execute({ sessionID })
+
+    expect(synthetics).toHaveLength(1)
+    expect(synthetics[0].description).toBe("advisor-reset")
+    expect(synthetics[0].resume).toBe(false)
+    expect(synthetics[0].text).toContain("reset")
+    expect(synthetics[0].text).not.toMatch(/\d{4}-/)
+    const status = runtime.getStatus(sessionID) as Record<string, unknown>
+    expect(status.pending).toBe(0)
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it("commands stay silent without a session context", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    await registerAdvisorCommands(c, runtime)
+
+    await registered["advisor-status"].execute({})
+    await registered["advisor-status"].execute({ sessionID: undefined })
+    await registered["advisor-reset"].execute({})
+    await registered["advisor-reset"].execute({ sessionID: undefined })
+
+    expect(synthetics).toHaveLength(0)
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it("advisor-review command is not registered", async () => {
+    const { registered, transform } = captureCommands()
+    const { c } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    await registerAdvisorCommands(c, runtime)
+
+    expect(Object.keys(registered)).toEqual(["advisor-status", "advisor-reset"])
+    expect(Object.keys(registered)).not.toContain("advisor-review")
+  })
+
+  it("unknown session ids get a bounded notification, never a generation", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    await registerAdvisorCommands(c, runtime)
+
+    await registered["advisor-status"].execute({ sessionID: "ses_absent" })
+    await registered["advisor-reset"].execute({ sessionID: "ses_absent" })
+
+    expect(synthetics).toHaveLength(2)
+    expect(synthetics[0].text).toBe("advisor-status: no session state for ses_absent")
+    expect(synthetics[1].text).toBe("advisor-reset: no session state for ses_absent")
+    expect(synthetics[0].resume).toBe(false)
+    expect(synthetics[1].resume).toBe(false)
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
+  })
+
+  it("command notifications do not wake session execution", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const runtime = new AdvisorRuntime(c, adminOpts())
+    const sessionID = "ses_admin_zero_wake"
+    await seedPrimary(runtime, sessionID)
+    seedPending(runtime, sessionID)
+    await registerAdvisorCommands(c, runtime)
+
+    await registered["advisor-status"].execute({ sessionID })
+    await registered["advisor-reset"].execute({ sessionID })
+
+    expect(synthetics).toHaveLength(2)
+    for (const input of synthetics) {
+      expect(input.resume).toBe(false)
     }
-    expect(calls.length).toBe(0)
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
   })
 })
 
@@ -1805,6 +1875,7 @@ describe("setup registration via direct lookup", () => {
       created: [] as string[],
       agentUpdates: [] as Array<{ id: string; fields: Record<string, unknown> }>,
       commandNames: [] as string[],
+      toolTransforms: 0,
       modelRegistrations: 0,
       modelGet: (_providerID: string, _modelID: string): unknown => undefined,
     }
@@ -1856,10 +1927,12 @@ describe("setup registration via direct lookup", () => {
         },
       },
       tool: {
+        // Recording tool surface: the plugin registers no tools, so this
+        // transform must never fire.
         transform: async (fn: (draft: { add: () => void }) => void) => {
-          state.created.push("tools")
+          state.toolTransforms++
           fn({ add: () => {} })
-          return { dispose: async () => { state.disposeCalls.push("tools") } }
+          return { dispose: async () => {} }
         },
       },
       command: {
@@ -1882,7 +1955,7 @@ describe("setup registration via direct lookup", () => {
     return { c, state }
   }
 
-  it("registers agents, session hook, tools, and commands when the provider list is empty but direct lookup resolves", async () => {
+  it("registers agents, session hook, and commands when the provider list is empty but direct lookup resolves", async () => {
     const { default: pluginWrapped } = await import("../src/index.js")
     const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
     const { c, state } = makePluginCtx()
@@ -1897,11 +1970,13 @@ describe("setup registration via direct lookup", () => {
     expect(update!.fields.model).toEqual({ id: "probe-alpha", providerID: "probe-prov", variant: undefined })
     expect(update!.fields.hidden).toBe(true)
 
-    expect(state.commandNames).toEqual(expect.arrayContaining(["advisor-status", "advisor-review", "advisor-reset"]))
-    expect(state.created).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+    expect(state.commandNames).toEqual(["advisor-status", "advisor-reset"])
+    expect(state.commandNames).not.toContain("advisor-review")
+    expect(state.created).toEqual(expect.arrayContaining(["hook", "commands", "agents"]))
+    expect(state.toolTransforms).toBe(0)
 
     await teardown!()
-    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "commands", "agents"]))
     // Every model-surface registration created during setup was disposed too.
     expect(state.disposeCalls.filter((d) => d === "model").length).toBe(state.modelRegistrations)
   })
@@ -1923,8 +1998,8 @@ describe("setup registration via direct lookup", () => {
     // Deferred completion registers asynchronously — bounded poll, no sleeps.
     await waitFor(() =>
       state.agentUpdates.length > 0 &&
-      state.commandNames.length >= 3 &&
-      ["hook", "tools", "commands", "agents"].every((name) => state.created.includes(name)),
+      state.commandNames.length >= 2 &&
+      ["hook", "commands", "agents"].every((name) => state.created.includes(name)),
     )
 
     const update = state.agentUpdates.find((u) => u.id === advisorAgentID("skeptic"))
@@ -1933,10 +2008,12 @@ describe("setup registration via direct lookup", () => {
     expect(update!.fields.model).toEqual({ id: "probe-alpha", providerID: "probe-prov", variant: undefined })
     expect(update!.fields.hidden).toBe(true)
 
-    expect(state.commandNames).toEqual(expect.arrayContaining(["advisor-status", "advisor-review", "advisor-reset"]))
+    expect(state.commandNames).toEqual(["advisor-status", "advisor-reset"])
+    expect(state.commandNames).not.toContain("advisor-review")
+    expect(state.toolTransforms).toBe(0)
 
     await teardown!()
-    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "commands", "agents"]))
     // Every model-surface registration created during the deferred watch was disposed too.
     expect(state.disposeCalls.filter((d) => d === "model").length).toBe(state.modelRegistrations)
   })
@@ -1968,6 +2045,7 @@ describe("setup registration via direct lookup", () => {
     expect(state.agentUpdates).toHaveLength(0)
     expect(state.commandNames).toHaveLength(0)
     expect(state.created).toHaveLength(0)
+    expect(state.toolTransforms).toBe(0)
     expect(warns.filter((w) => w.includes('Skipped "Skeptic": no model configured')).length).toBe(1)
 
     await teardown!()

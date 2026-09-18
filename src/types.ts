@@ -4,7 +4,7 @@
  * Server surface: written for the v2.0.5 runtime-verified shape — `ctx.model`
  * and `ctx.provider` are the split catalog surfaces and `ctx.catalog` is gone
  * (opencode 2.0.4+). The session /
- * event / tool extension APIs are host-injected and were never typed for our
+ * event extension APIs are host-injected and were never typed for our
  * import specifiers in the published packages.
  *
  * Only members this repository actually consumes are declared; host-injected
@@ -78,17 +78,6 @@ export interface CommandDraftLite {
   }): void
 }
 
-/** Tool registration draft handed to `ctx.tool.transform` callbacks. */
-export interface ToolTransformDraftLite {
-  add(tool: {
-    name: string
-    description: string
-    input: unknown
-    execute: (...args: any[]) => unknown
-    options?: { namespace?: string; codemode?: boolean; permission?: unknown }
-  }): void
-}
-
 /** Session extension surface (host-injected beta line; typed adapter in context.ts). */
 export interface SessionApiLite {
   hook(name: string, callback: (event: unknown) => void | Promise<void>): Promise<TransformRegistrationLite>
@@ -145,8 +134,4 @@ export interface PluginContext {
   readonly session?: SessionApiLite
   /** Host-injected event subscription; presence validated in `ctx()` (context.ts). */
   readonly event?: EventApiLite
-  /** Host-injected tool registration; presence validated in `ctx()` (context.ts). */
-  readonly tool?: {
-    transform(callback: (draft: ToolTransformDraftLite) => void | Promise<void>): Promise<TransformRegistrationLite>
-  }
 }

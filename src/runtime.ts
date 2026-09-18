@@ -1041,63 +1041,6 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     }
   }
 
-  // ── Bounded dump ── ──
-
-  getDump(sessionID: string): string {
-    const rt = this.primaries.get(sessionID)
-    if (!rt) return "no-session"
-
-    const dump: AdvisorDump = {
-      sessionID: rt.sessionID,
-      status: rt.emission.status,
-      pending: rt.pending.length,
-      desynced: rt.desynced,
-      cooldown: rt.emission.cooldownRemaining,
-      interrupted: rt.emission.userInterrupted,
-      terminalAnswer: rt.emission.terminalAnswer,
-      epoch: rt.epoch,
-      advisors: this.options.advisors.map((a) => {
-        const m = this.advisorMetrics.get(a.slug)
-        const modelStr = a.model
-          ? `${a.model.providerID}/${a.model.modelID}${a.model.variant ? "#" + a.model.variant : ""}`
-          : this.options.defaultModel
-            ? `${this.options.defaultModel.providerID}/${this.options.defaultModel.modelID}${this.options.defaultModel.variant ? "#" + this.options.defaultModel.variant : ""}`
-            : "no_model"
-        return {
-          name: a.name,
-          slug: a.slug,
-          enabled: a.enabled,
-          model: modelStr,
-          health: this.advisorHealth.get(a.slug)?.state ?? "disabled",
-          metrics: {
-            requests: m?.requests ?? 0,
-            accepted: m?.acceptedNotes ?? 0,
-            suppressed: m?.suppressedNotes ?? 0,
-            dropped: m?.droppedUpdates ?? 0,
-            estimatedTokens: (m?.estimatedInputTokens ?? 0) + (m?.estimatedOutputTokens ?? 0),
-          },
-        }
-      }),
-      recentSynthetics: rt.syntheticLedger.slice(-10).map((s) => ({
-        updateID: s.updateID,
-        advisors: s.notes.map((n) => `${n.advisor}:${n.severity}`),
-        timestamp: s.timestamp,
-      })),
-    }
-
-    return formatDump(dump)
-  }
-
-  // ── Tool-accessible commands ───
-
-  async reviewNow(sessionID: string): Promise<string> {
-    const rt = this.primaries.get(sessionID)
-    if (!rt) return "no-session"
-    if (rt.pending.length === 0) return "no-pending"
-    await this.processQueue(rt)
-    return "triggered"
-  }
-
   reset(sessionID: string): string {
     const rt = this.primaries.get(sessionID)
     if (!rt) return "no-session"
@@ -1285,33 +1228,6 @@ export interface CoalescedUpdate {
   model: { id: string; providerID: string; variant?: string }
 }
 
-// ── Bounded dump format ──
-export interface AdvisorDump {
-  sessionID: string
-  status: string
-  pending: number
-  desynced: boolean
-  cooldown: number
-  interrupted: boolean
-  terminalAnswer: boolean
-  epoch: number
-  advisors: {
-    name: string
-    slug: string
-    enabled: boolean
-    model: string
-    health: HealthState
-    metrics: {
-      requests: number
-      accepted: number
-      suppressed: number
-      dropped: number
-      estimatedTokens: number
-    }
-  }[]
-  recentSynthetics: { updateID: string; advisors: string[]; timestamp: number }[]
-}
-
 // --- consolidated from metrics.ts (2026-09-17, coupling fix) ---
 
 // ── Token estimation (estimates, never exact) ──
@@ -1426,28 +1342,4 @@ export function shouldDropBacklog(health: AdvisorHealth): boolean {
 
 export function shouldHalt(health: AdvisorHealth): boolean {
   return health.consecutiveDropCycles >= 3
-}
-
-// ── Bounded dump formatting ───
-export function formatDump(dump: AdvisorDump): string {
-  const lines: string[] = []
-  lines.push(`Session: ${dump.sessionID}`)
-  lines.push(`Status: ${dump.status} | Epoch: ${dump.epoch}`)
-  lines.push(`Pending: ${dump.pending} | Desynced: ${dump.desynced} | Cooldown: ${dump.cooldown}`)
-  lines.push(`Interrupted: ${dump.interrupted} | Terminal: ${dump.terminalAnswer}`)
-  lines.push("")
-  lines.push("Advisors:")
-  for (const a of dump.advisors) {
-    lines.push(`  ${a.name} (${a.slug}) - ${a.health} | Model: ${a.model}`)
-    lines.push(`    Requests: ${a.metrics.requests} | Accepted: ${a.metrics.accepted} | Suppressed: ${a.metrics.suppressed} | Dropped: ${a.metrics.dropped}`)
-    lines.push(`    Est. tokens: ${a.metrics.estimatedTokens}`)
-  }
-  if (dump.recentSynthetics.length > 0) {
-    lines.push("")
-    lines.push(`Recent synthetics (last ${dump.recentSynthetics.length}):`)
-    for (const s of dump.recentSynthetics) {
-      lines.push(`  ${s.updateID} by ${s.advisors.join(", ")} at ${new Date(s.timestamp).toISOString()}`)
-    }
-  }
-  return lines.join("\n")
 }

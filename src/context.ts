@@ -37,21 +37,6 @@ export interface GenerateInput {
   prompt: string
 }
 
-export interface ToolExecuteContext {
-  sessionID: string
-  agent: string
-  assistantMessageID: string
-  toolCallID: string
-}
-
-export interface ToolDefinition {
-  name: string
-  description: string
-  input: Record<string, unknown>
-  execute: (input: Record<string, unknown>, context: ToolExecuteContext) => Promise<unknown>
-  options?: { namespace?: string; codemode?: boolean; permission?: unknown }
-}
-
 // ── RuntimePluginContext — typed beta API adapter ──────────────────────────
 
 export interface RuntimePluginContext extends PluginContext {
@@ -66,13 +51,6 @@ export interface RuntimePluginContext extends PluginContext {
   event: {
     subscribe: () => AsyncIterable<{ type: string; [key: string]: unknown }>
   }
-  tool: {
-    transform: (callback: (draft: ToolTransformDraft) => void | Promise<void>) => Promise<{ dispose: () => Promise<void> }>
-  }
-}
-
-export interface ToolTransformDraft {
-  add: (tool: ToolDefinition) => void
 }
 
 // ── Catalog snapshot — adapter for transform-only catalog API ──────────────
@@ -105,7 +83,7 @@ export interface ResolvedModel {
 // ── Host shape validation ──────────────────────────────────────────────────
 
 /**
- * The host OpenCode runtime injects session, event, and tool APIs that the
+ * The host OpenCode runtime injects session and event APIs that the
  * historical V1-line plugin-package types never declared (that devDependency
  * is gone as of 2026-09-17; the local shapes live in `types.ts`). This adapter validates
  * their presence at setup time and surfaces a clear error if they are missing,
@@ -138,13 +116,6 @@ export function ctx(c: PluginContext): RuntimePluginContext {
   }
   const ev = event as Record<string, unknown>
   if (typeof ev.subscribe !== "function") throw new Error("opencode.advisors: host is missing ctx.event.subscribe")
-
-  const tool = (c as unknown as Record<string, unknown>).tool
-  if (!tool || typeof tool !== "object") {
-    throw new Error("opencode.advisors: host is missing ctx.tool (beta API)")
-  }
-  const tl = tool as Record<string, unknown>
-  if (typeof tl.transform !== "function") throw new Error("opencode.advisors: host is missing ctx.tool.transform")
 
   return c as unknown as RuntimePluginContext
 }

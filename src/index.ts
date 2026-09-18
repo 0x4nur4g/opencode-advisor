@@ -1,11 +1,10 @@
 import type { PluginContext, Plugin } from "./types.js"
-import { ctx, snapshotCatalog } from "./context.js"
+import { ctx } from "./context.js"
 import type { RuntimePluginContext } from "./context.js"
 import { parseOptions } from "./options.js"
 import { registerAdvisorAgents } from "./agents.js"
 import type { AdvisorRegistrationResult } from "./agents.js"
 import { AdvisorRuntime } from "./runtime.js"
-import { registerAdvisorTools } from "./tools.js"
 import { registerAdvisorCommands } from "./commands.js"
 import type { ParsedOptions } from "./options.js"
 
@@ -13,7 +12,7 @@ const plugin: Plugin = {
   id: "opencode.advisors",
   setup: async (pluginCtx: PluginContext) => {
     // ── Validate host capabilities before any registration ─────────────────
-    // ctx() performs runtime shape assertions on the beta session/event/tool
+    // ctx() performs runtime shape assertions on the beta session/event
     // APIs. If the host is missing required capabilities, it throws a clear
     // error before any partial registration occurs.
     let context: RuntimePluginContext
@@ -37,33 +36,9 @@ const plugin: Plugin = {
     if (!options.enabled) return
     if (options.advisors.length === 0) return
 
-    // ── Resolve catalog for model provenance (early, before agent registration) ──
-    // Snapshot the live catalog once so status output can show model provenance
-    // without a second catalog round-trip. Errors are non-fatal.
-    let catalogSnapshot: Awaited<ReturnType<typeof snapshotCatalog>> | null = null
-    try {
-      catalogSnapshot = await snapshotCatalog(pluginCtx)
-    } catch {
-      // Catalog snapshot is best-effort; agent registration has its own
-      // catalog resolution inside registerAdvisorAgents.
-    }
-
     // ── Setup ──────────────────────────────────────────────────────────────
     const controller = new AbortController()
     const runtime = new AdvisorRuntime(context, options, controller.signal)
-
-    // getDump wraps getStatus for the advisor_dump tool.
-    // Standalone function to avoid extending the runtime class.
-    const getDump = (sessionID?: string, raw?: boolean): unknown => {
-      const status = runtime.getStatus(sessionID)
-      if (!raw) return status
-      return {
-        ...(status as Record<string, unknown>),
-        catalog: catalogSnapshot
-          ? { providerCount: catalogSnapshot.providers.size }
-          : { error: "catalog-unavailable" },
-      }
-    }
 
     const disposers: Array<{ dispose: () => Promise<void> }> = []
     let agentResult: AdvisorRegistrationResult | null = null
@@ -105,10 +80,7 @@ const plugin: Plugin = {
               const hook = await context.session.hook("context", (event) => runtime.onContext(event))
               if (alive) disposers.push(hook)
               else await hook.dispose()
-              const tools = await registerAdvisorTools(context, runtime, getDump)
-              if (alive) disposers.push(tools)
-              else await tools.dispose()
-              const commands = await registerAdvisorCommands(pluginCtx)
+              const commands = await registerAdvisorCommands(pluginCtx, runtime)
               if (alive) disposers.push(commands)
               else await commands.dispose()
               eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
@@ -143,12 +115,8 @@ const plugin: Plugin = {
       const hook = await context.session.hook("context", (event) => runtime.onContext(event))
       disposers.push(hook)
 
-      // Register tools
-      const tools = await registerAdvisorTools(context, runtime, getDump)
-      disposers.push(tools)
-
-      // Register optional advisor commands (callback commands posting a synthetic instruction)
-      const commands = await registerAdvisorCommands(pluginCtx)
+      // Register administrative notification commands (direct in-memory status/reset)
+      const commands = await registerAdvisorCommands(pluginCtx, runtime)
       disposers.push(commands)
 
       // Start event consumption (background, never awaited)

@@ -76,6 +76,27 @@ Key options (the full option set is defined in `src/options.ts`):
 
 Out-of-range values are rejected with a path-specific error, not silently clamped.
 
+## Reviews and Controls
+
+Reviews are fully automated and passive: session hooks observe context, updates
+queue inside the runtime, thresholds drain the queue, and advisory notes are
+delivered as synthetic session messages (`ctx.session.synthetic`). No tool call
+or manual trigger is involved.
+
+The only user-facing controls are two administrative commands:
+
+| Command | Effect |
+|---|---|
+| `advisor-status` | Reads in-memory runtime state for the current session and posts a bounded status notification (status, queue depth, per-advisor model, health, metrics). |
+| `advisor-reset` | Clears the current session's advisor state (buffers, queue, dedupe, cooldown) and posts a deterministic confirmation. |
+
+Both run directly in the plugin process: they read or mutate in-memory state and
+post a notification-style message with `resume:false`, so it appears in the
+session inbox without scheduling any model execution — invoking either command
+performs zero primary-model generation. They stay silent when invoked without a
+session (headless runs). There are no model-callable advisor tools and no manual
+review command.
+
 ## Bundle
 
 ```bash
