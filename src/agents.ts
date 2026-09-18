@@ -1,9 +1,14 @@
-import type { PluginContext } from "./types.js"
-import type { RuntimePluginContext, ResolvedModel } from "./context.js"
-import { snapshotCatalog } from "./context.js"
+import type { PluginContext, ModelRef } from "./types.js"
+import type { RuntimePluginContext, ResolvedModel, SnapshotWaitOptions, CatalogSnapshot } from "./context.js"
+import { raceResolved, watchCatalog } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import { advisorAgentID } from "./options.js"
 import { BASE_POLICY } from "./prompt.js"
+
+/** How long setup may block on first transform fires. Hosts dispatch
+ *  transform callbacks only after plugin setup returns, so this stays
+ *  small; sync-fire hosts and legacy catalog surfaces resolve here. */
+const EAGER_RESOLUTION_WAIT_MS = 250
 
 export interface ResolvedAdvisor {
   advisor: ParsedAdvisor
@@ -18,6 +23,10 @@ export interface AdvisorRegistrationResult {
   resolved: ResolvedAdvisor[]
   /** Advisors that could not be registered (no_model, follow_primary deferred, or disabled) */
   skipped: Array<{ advisor: ParsedAdvisor; reason: "disabled" | "no_model" | "unresolved_variant" | "follow_primary" }>
+  /** Present when configured refs could not be resolved during setup:
+   *  resolves (never rejects) once background retries settle; the same
+   *  result object is mutated with the final resolved/skipped lists. */
+  deferred?: Promise<AdvisorRegistrationResult>
 }
 
 /**
@@ -30,76 +39,156 @@ export interface AdvisorRegistrationResult {
  *
  * Hidden advisor agents with deny-all permissions, mode all,
  * model only when resolved.
+ *
+ * Configured refs are watched through a persistent transform registration:
+ * a short eager wait resolves sync-fire hosts inline, while deferred-fire
+ * hosts finalize through the returned `deferred` promise after the watch's
+ * bounded background retries settle — setup never blocks on the host
+ * dispatching transform callbacks.
  */
 export async function registerAdvisorAgents(
   ctx: RuntimePluginContext,
   options: ParsedOptions,
+  snapshotOpts?: { waitMs?: number; retryMs?: number; signal?: AbortSignal },
 ): Promise<AdvisorRegistrationResult> {
-  // Snapshot the live catalog for model resolution (transform-only adapter)
-  const catalog = await snapshotCatalog(ctx as PluginContext)
-
-  const resolvedList: ResolvedAdvisor[] = []
-  const skipped: AdvisorRegistrationResult["skipped"] = []
-
+  // Snapshot the live catalog for model resolution (transform-only adapter).
+  // Configured refs are collected up front so the snapshot can complete them
+  // via direct draft reads when the provider list under-reports or defers.
+  const refs: ModelRef[] = []
   for (const advisor of options.advisors) {
-    if (!advisor.enabled) {
-      skipped.push({ advisor, reason: "disabled" })
-      continue
-    }
-
-    // followPrimary is deferred — do not register a fixed-model agent
-    if (advisor.followPrimary) {
-      skipped.push({ advisor, reason: "follow_primary" })
-      continue
-    }
-
-    // Resolve effective model: per-advisor override > plugin defaultModel > no_model
+    if (!advisor.enabled || advisor.followPrimary) continue
     const modelRef = advisor.model ?? options.defaultModel
-    if (!modelRef) {
-      skipped.push({ advisor, reason: "no_model" })
-      continue
-    }
-
-    const resolved = catalog.resolve({
-      id: modelRef.modelID,
-      providerID: modelRef.providerID,
-      variant: modelRef.variant,
-    })
-    if (!resolved) {
-      skipped.push({
-        advisor,
-        reason: modelRef.variant ? "unresolved_variant" : "no_model",
-      })
-      continue
-    }
-
-    const source = advisor.model ? "persona-override" as const : "advisor-default" as const
-    resolvedList.push({ advisor, model: resolved, source })
+    if (!modelRef) continue
+    refs.push({ providerID: modelRef.providerID, id: modelRef.modelID, variant: modelRef.variant })
   }
 
-  // Register only resolved advisors
-  const registration = await ctx.agent.transform((agents) => {
-    for (const { advisor, model } of resolvedList) {
-      const id = advisorAgentID(advisor.slug)
-      agents.update(id, (agent) => {
-        agent.description = `Passive reviewer: ${advisor.name}`
-        agent.mode = "all"
-        agent.hidden = true
-        agent.system = BASE_POLICY
-        agent.model = model.ref
-        agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
-        // ProviderRequest is required by AgentV2Info but the host fills
-        // defaults; we leave it as-is from the existing agent record.
-        // Request field is required by the type but host-initialized
+  const result: AdvisorRegistrationResult = { dispose: async () => {}, resolved: [], skipped: [] }
+  let agentRegistration: { dispose: () => Promise<void> } | undefined
+  let finalized = false
+
+  // Compute resolved/skipped from the live snapshot and, when any advisor
+  // resolved, apply the agent transform. Idempotent.
+  const finalize = async (snapshot: CatalogSnapshot): Promise<void> => {
+    if (finalized) return
+    finalized = true
+
+    const resolvedList: ResolvedAdvisor[] = []
+    const skipped: AdvisorRegistrationResult["skipped"] = []
+
+    for (const advisor of options.advisors) {
+      if (!advisor.enabled) {
+        skipped.push({ advisor, reason: "disabled" })
+        continue
+      }
+
+      // followPrimary is deferred — do not register a fixed-model agent
+      if (advisor.followPrimary) {
+        skipped.push({ advisor, reason: "follow_primary" })
+        continue
+      }
+
+      // Resolve effective model: per-advisor override > plugin defaultModel > no_model
+      const modelRef = advisor.model ?? options.defaultModel
+      if (!modelRef) {
+        skipped.push({ advisor, reason: "no_model" })
+        continue
+      }
+
+      const resolved = snapshot.resolve({
+        id: modelRef.modelID,
+        providerID: modelRef.providerID,
+        variant: modelRef.variant,
+      })
+      if (!resolved) {
+        skipped.push({
+          advisor,
+          reason: modelRef.variant ? "unresolved_variant" : "no_model",
+        })
+        continue
+      }
+
+      const source = advisor.model ? "persona-override" as const : "advisor-default" as const
+      resolvedList.push({ advisor, model: resolved, source })
+    }
+
+    result.resolved = resolvedList
+    result.skipped = skipped
+
+    // Register only resolved advisors
+    if (resolvedList.length > 0) {
+      agentRegistration = await ctx.agent.transform((agents) => {
+        for (const { advisor, model } of resolvedList) {
+          const id = advisorAgentID(advisor.slug)
+          agents.update(id, (agent) => {
+            agent.description = `Passive reviewer: ${advisor.name}`
+            agent.mode = "all"
+            agent.hidden = true
+            agent.system = BASE_POLICY
+            agent.model = model.ref
+            agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
+            // ProviderRequest is required by AgentV2Info but the host fills
+            // defaults; we leave it as-is from the existing agent record.
+            // Request field is required by the type but host-initialized
+          })
+        }
       })
     }
+  }
+
+  const watch = await watchCatalog(ctx as PluginContext, refs, {
+    retryMs: snapshotOpts?.retryMs,
+    signal: snapshotOpts?.signal,
   })
-
-  return {
-    dispose: () => registration.dispose(),
-    resolved: resolvedList,
-    skipped,
+  result.dispose = async () => {
+    try {
+      await watch.dispose()
+    } catch {
+      // best-effort
+    }
+    try {
+      await agentRegistration?.dispose()
+    } catch {
+      // best-effort
+    }
   }
+
+  if (refs.length === 0) {
+    await finalize(watch.snapshot)
+    await watch.dispose()
+    return result
+  }
+
+  // EAGER: bounded first-fire wait (sync-fire hosts resolve here; deferred
+  // hosts fall through without blocking setup for long).
+  await raceResolved(
+    watch.settled,
+    snapshotOpts?.waitMs ?? EAGER_RESOLUTION_WAIT_MS,
+    snapshotOpts?.signal,
+  )
+  if (watch.satisfied()) {
+    await finalize(watch.snapshot)
+    await watch.dispose()
+    return result
+  }
+
+  // DEFERRED: setup stays non-blocking. The watch's background retries
+  // settle after the host starts dispatching fires; finalize then applies
+  // the agent registration.
+  result.deferred = (async (): Promise<AdvisorRegistrationResult> => {
+    try {
+      await watch.settled
+      // Aborted teardown must not register anything new.
+      if (!snapshotOpts?.signal?.aborted) await finalize(watch.snapshot)
+    } finally {
+      try {
+        await watch.dispose()
+      } catch {
+        // best-effort
+      }
+    }
+    return result
+  })()
+  return result
 }
 
 /**
@@ -111,9 +200,10 @@ export async function registerAdvisorAgents(
 export async function reloadAdvisorAgents(
   ctx: RuntimePluginContext,
   options: ParsedOptions,
+  snapshotOpts?: SnapshotWaitOptions,
 ): Promise<AdvisorRegistrationResult> {
   // Dispose is handled by the caller — we just re-register
-  const result = await registerAdvisorAgents(ctx, options)
+  const result = await registerAdvisorAgents(ctx, options, snapshotOpts)
 
   // Reload when available (the Reload capability is mixed into AgentHooks
   // by the promise API — ctx.agent.reload()).

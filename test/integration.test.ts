@@ -3,9 +3,9 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { parseOptions } from "../src/options.js"
+import { parseOptions, advisorAgentID } from "../src/options.js"
 import { AdvisorRuntime } from "../src/runtime.js"
-import { ctx } from "../src/context.js"
+import { ctx, snapshotCatalog, watchCatalog } from "../src/context.js"
 import { buildReviewerPrompt, BASE_POLICY } from "../src/prompt.js"
 import { discoverWatchdog } from "../src/guidance.js"
 import { escapeXml } from "../src/prompt.js"
@@ -1328,15 +1328,16 @@ describe("advisor session location gating", () => {
 
 describe("advisor tools session binding", () => {
   type ToolDef = {
+    name: string
     description: string
-    jsonSchema: Record<string, unknown>
-    execute: (input: Record<string, unknown>, execCtx: ToolExecuteContext) => Promise<{ structured: Record<string, unknown>; content: Array<{ type: string; text: string }> }>
+    input: Record<string, unknown>
+    execute: (input: Record<string, unknown>, execCtx: ToolExecuteContext) => Promise<{ output: Record<string, unknown>; content: Array<{ type: string; text: string }> }>
   }
 
   function captureTools() {
     const registered: Record<string, ToolDef> = {}
-    const transform = async (fn: (t: { add: (name: string, def: ToolDef, opts?: unknown) => void }) => void) => {
-      fn({ add: (name, def) => { registered[name] = def } })
+    const transform = async (fn: (t: { add: (def: ToolDef) => void }) => void) => {
+      fn({ add: (def) => { registered[def.name] = def } })
       return { dispose: async () => {} }
     }
     return { registered, transform }
@@ -1368,13 +1369,13 @@ describe("advisor tools session binding", () => {
     await registerAdvisorTools(c, runtime, (id) => ({ dumpOf: id }))
     for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
       expect(registered[name]).toBeDefined()
-      expect((registered[name].jsonSchema.properties as Record<string, unknown>).sessionID).toBeUndefined()
+      expect((registered[name].input.properties as Record<string, unknown>).sessionID).toBeUndefined()
     }
 
     // advisor_status
     const statusRes = await registered["advisor_status"].execute({ sessionID: "ses_foreign" }, execCtxFor())
     expect(calls[0]).toEqual({ fn: "getStatus", sessionID: "ses_caller" })
-    expect((statusRes.structured as { status: { id?: string } }).status).toEqual({ id: "ses_caller" })
+    expect((statusRes.output as { status: { id?: string } }).status).toEqual({ id: "ses_caller" })
 
     // advisor_review_now
     const reviewRes = await registered["advisor_review_now"].execute({ sessionID: "ses_foreign" }, execCtxFor())
@@ -1388,7 +1389,7 @@ describe("advisor tools session binding", () => {
 
     // advisor_dump (raw param still accepted)
     const dumpRes = await registered["advisor_dump"].execute({ raw: true }, execCtxFor())
-    expect((dumpRes.structured as { dump: { dumpOf?: string } }).dump).toEqual({ dumpOf: "ses_caller" })
+    expect((dumpRes.output as { dump: { dumpOf?: string } }).dump).toEqual({ dumpOf: "ses_caller" })
   })
 
   it("returns no-session-context when execCtx.sessionID is missing or empty", async () => {
@@ -1402,9 +1403,9 @@ describe("advisor tools session binding", () => {
 
     for (const name of ["advisor_status", "advisor_review_now", "advisor_reset", "advisor_dump"]) {
       const empty = await registered[name].execute({}, execCtxFor(""))
-      expect(empty.structured).toEqual({ error: "no-session-context" })
+      expect(empty.output).toEqual({ error: "no-session-context" })
       const absent = await registered[name].execute({}, undefined as unknown as ToolExecuteContext)
-      expect(absent.structured).toEqual({ error: "no-session-context" })
+      expect(absent.output).toEqual({ error: "no-session-context" })
       expect(absent.content[0].text).toContain(name)
     }
     expect(calls.length).toBe(0)
@@ -1579,5 +1580,397 @@ describe("dispatch-path secret redaction", () => {
     expect(generateCalls[0].prompt).toContain("<review-attention")
     expect(generateCalls[0].prompt).toContain("[REDACTED]")
     expect(generateCalls[0].prompt).not.toContain(RAW_GUIDE_KEY)
+  })
+})
+
+describe("model resolution fallback", () => {
+  it("resolves configured refs via direct draft.get when the provider list is empty", async () => {
+    // Split host surface: the draft IS the model namespace, and config-defined
+    // providers are omitted from draft.provider.list() (the live gap).
+    let disposals = 0
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          fn({
+            get: (providerID: string, modelID: string) =>
+              providerID === "probe-prov" && modelID === "probe-alpha"
+                ? { id: "probe-alpha", providerID: "probe-prov", variants: [{ id: "medium" }] }
+                : undefined,
+            provider: { list: () => [] },
+          })
+          return { dispose: async () => { disposals++ } }
+        },
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-prov/probe-alpha#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+
+    const reg = await registerAdvisorAgents(c, opts, { waitMs: 10, retryMs: 50 })
+    expect(reg.resolved.length).toBe(1)
+    expect(reg.resolved[0].model.ref).toEqual({ id: "probe-alpha", providerID: "probe-prov", variant: "medium" })
+    expect(reg.skipped).toEqual([])
+    await reg.dispose()
+    // The snapshot registration was disposed before returning — no leak.
+    expect(disposals).toBe(1)
+  })
+
+  it("resolves when the model only appears on later transform registrations (deferred population)", async () => {
+    let registrations = 0
+    const record = { id: "probe-alpha", providerID: "probe-prov" }
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          registrations++
+          const n = registrations
+          fn({
+            get: () => (n >= 3 ? record : undefined),
+            provider: { list: () => [] },
+          })
+          return { dispose: async () => {} }
+        },
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-prov/probe-alpha",
+      advisors: [{ name: "Skeptic" }],
+    })
+
+    const reg = await registerAdvisorAgents(c, opts, { waitMs: 5, retryMs: 500 })
+    // Setup no longer blocks on the deferred fire; the returned promise
+    // settles once the watch's background retries resolve the ref.
+    if (reg.deferred) await reg.deferred
+    expect(reg.resolved.length).toBe(1)
+    await reg.dispose()
+  })
+
+  it("skips safely when the model is missing everywhere", async () => {
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          fn({ get: () => undefined, provider: { list: () => [] } })
+          return { dispose: async () => {} }
+        },
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-prov/probe-alpha",
+      advisors: [{ name: "Skeptic" }],
+    })
+
+    const start = Date.now()
+    const reg = await registerAdvisorAgents(c, opts, { waitMs: 5, retryMs: 120 })
+    // Wait for the watch deadline so the skip list is final.
+    if (reg.deferred) await reg.deferred
+    expect(reg.resolved.length).toBe(0)
+    expect(reg.skipped.length).toBe(1)
+    expect(reg.skipped[0].reason).toBe("no_model")
+    expect(Date.now() - start).toBeLessThan(1000)
+    await reg.dispose()
+  })
+
+  it("keeps legacy catalog-surface resolution working (nested draft.model.get)", async () => {
+    const legacySurface = {
+      transform: async (fn: (draft: unknown) => void) => {
+        fn({
+          model: {
+            get: (providerID: string, modelID: string) =>
+              providerID === "legacy-prov" && modelID === "legacy-model"
+                ? { id: "legacy-model", providerID: "legacy-prov" }
+                : undefined,
+          },
+          provider: { list: () => [] },
+        })
+        return { dispose: async () => {} }
+      },
+    }
+    const c = mockCtx({ catalog: legacySurface } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "legacy-prov/legacy-model",
+      advisors: [{ name: "Skeptic" }],
+    })
+
+    const reg = await registerAdvisorAgents(c, opts, { waitMs: 10, retryMs: 50 })
+    expect(reg.resolved.length).toBe(1)
+    await reg.dispose()
+  })
+
+  it("resolves refs after a mid-wait late fire without retries", async () => {
+    let fire: ((draft: unknown) => void) | undefined
+    let registrations = 0
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          registrations++
+          fire = fn
+          fn({ get: () => undefined, provider: { list: () => [] } })
+          // Deferred transform: the same callback fires again with the model
+          // after transform() has already resolved. 30ms lands inside the
+          // watch's first 50ms backoff window, so no retry registration is
+          // created before the live registration resolves the ref.
+          setTimeout(() => {
+            fire?.({ get: () => ({ id: "probe-alpha", providerID: "probe-prov" }), provider: { list: () => [] } })
+          }, 30)
+          return { dispose: async () => {} }
+        },
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-prov/probe-alpha",
+      advisors: [{ name: "Skeptic" }],
+    })
+
+    const reg = await registerAdvisorAgents(c, opts, { waitMs: 500, retryMs: 50 })
+    expect(reg.resolved.length).toBe(1)
+    // The wait exited early on the late fire; no retry registration was made.
+    expect(registrations).toBe(1)
+    await reg.dispose()
+  })
+
+  it("disposes every transform registration it creates", async () => {
+    let registrations = 0
+    let disposals = 0
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          registrations++
+          fn({
+            get: () => ({ id: "probe-alpha", providerID: "probe-prov" }),
+            provider: { list: () => [] },
+          })
+          return { dispose: async () => { disposals++ } }
+        },
+      },
+    } as any)
+
+    const snapshot = await snapshotCatalog(c, [{ providerID: "probe-prov", id: "probe-alpha" }])
+    expect(registrations).toBeGreaterThanOrEqual(1)
+    expect(disposals).toBe(registrations)
+    expect(snapshot.resolve({ providerID: "probe-prov", id: "probe-alpha" })).not.toBeNull()
+  })
+
+  it("watchCatalog settles satisfied after a late fire and disposes its registrations", async () => {
+    let fire: ((draft: unknown) => void) | undefined
+    let registrations = 0
+    let disposals = 0
+    const c = mockCtx({
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          registrations++
+          fire = fn
+          // First fire misses; the same callback re-fires with the model
+          // shortly after — mirrors a host whose first fire lands post-setup.
+          fn({ get: () => undefined, provider: { list: () => [] } })
+          setTimeout(() => {
+            fire?.({ get: () => ({ id: "probe-alpha", providerID: "probe-prov" }), provider: { list: () => [] } })
+          }, 30)
+          return { dispose: async () => { disposals++ } }
+        },
+      },
+    } as any)
+
+    const ref = { providerID: "probe-prov", id: "probe-alpha" }
+    const w = await watchCatalog(c, [ref], { retryMs: 200 })
+    const ok = await w.settled
+    expect(ok).toBe(true)
+    expect(w.satisfied()).toBe(true)
+    expect(w.snapshot.resolve(ref)).not.toBeNull()
+
+    await w.dispose()
+    expect(disposals).toBe(registrations)
+  })
+})
+
+describe("setup registration via direct lookup", () => {
+  /** Bounded condition poll for async completion; no blind sleeps. */
+  async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await new Promise((r) => setTimeout(r, 10))
+    }
+  }
+
+  /** Full plugin-context fake: flat model surface with an empty provider list,
+   *  plus every registration surface the setup path touches. */
+  function makePluginCtx() {
+    const state = {
+      disposeCalls: [] as string[],
+      created: [] as string[],
+      agentUpdates: [] as Array<{ id: string; fields: Record<string, unknown> }>,
+      commandNames: [] as string[],
+      modelRegistrations: 0,
+      modelGet: (_providerID: string, _modelID: string): unknown => undefined,
+    }
+
+    const c = {
+      options: {
+        enabled: true,
+        defaultModel: "probe-prov/probe-alpha",
+        advisors: [{ name: "Skeptic" }],
+      },
+      event: {
+        subscribe: () => ({
+          [Symbol.asyncIterator]: () => ({
+            next: () => Promise.resolve({ done: true as const, value: undefined }),
+          }),
+        }),
+      },
+      session: {
+        hook: async () => {
+          state.created.push("hook")
+          return { dispose: async () => { state.disposeCalls.push("hook") } }
+        },
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test" } }),
+        generate: async () => ({ text: '{"action":"silence"}' }),
+        synthetic: async () => {},
+        interrupt: async () => {},
+      },
+      model: {
+        transform: async (fn: (draft: unknown) => void) => {
+          state.modelRegistrations++
+          fn({ get: state.modelGet, provider: { list: () => [] } })
+          return { dispose: async () => { state.disposeCalls.push("model") } }
+        },
+      },
+      agent: {
+        transform: async (
+          fn: (draft: { update: (id: string, updater: (agent: Record<string, unknown>) => void) => void }) => void,
+        ) => {
+          state.created.push("agents")
+          fn({
+            update: (id, updater) => {
+              const agent: Record<string, unknown> = {}
+              updater(agent)
+              state.agentUpdates.push({ id, fields: agent })
+            },
+          })
+          return { dispose: async () => { state.disposeCalls.push("agents") } }
+        },
+      },
+      tool: {
+        transform: async (fn: (draft: { add: () => void }) => void) => {
+          state.created.push("tools")
+          fn({ add: () => {} })
+          return { dispose: async () => { state.disposeCalls.push("tools") } }
+        },
+      },
+      command: {
+        transform: async (
+          fn: (draft: {
+            add: (cmd: { name: string; description: string; execute: unknown }) => void
+          }) => void,
+        ) => {
+          state.created.push("commands")
+          fn({
+            add: (cmd) => {
+              state.commandNames.push(String(cmd.name))
+            },
+          })
+          return { dispose: async () => { state.disposeCalls.push("commands") } }
+        },
+      },
+    }
+
+    return { c, state }
+  }
+
+  it("registers agents, session hook, tools, and commands when the provider list is empty but direct lookup resolves", async () => {
+    const { default: pluginWrapped } = await import("../src/index.js")
+    const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
+    const { c, state } = makePluginCtx()
+    state.modelGet = () => ({ id: "probe-alpha", providerID: "probe-prov", variants: [{ id: "medium" }] })
+
+    const teardown = await plugin.setup(c)
+    expect(typeof teardown).toBe("function")
+
+    const update = state.agentUpdates.find((u) => u.id === advisorAgentID("skeptic"))
+    expect(update).toBeDefined()
+    expect(update!.id).toBe("advisor/skeptic")
+    expect(update!.fields.model).toEqual({ id: "probe-alpha", providerID: "probe-prov", variant: undefined })
+    expect(update!.fields.hidden).toBe(true)
+
+    expect(state.commandNames).toEqual(expect.arrayContaining(["advisor-status", "advisor-review", "advisor-reset"]))
+    expect(state.created).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+
+    await teardown!()
+    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+    // Every model-surface registration created during setup was disposed too.
+    expect(state.disposeCalls.filter((d) => d === "model").length).toBe(state.modelRegistrations)
+  })
+
+  it("still registers everything when the model appears only on a later registration (deferred)", async () => {
+    const { default: pluginWrapped } = await import("../src/index.js")
+    const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
+    const { c, state } = makePluginCtx()
+    // First direct lookup (the watch's setup registration) misses; a later
+    // retry registration sees the late-populated model. Setup must return
+    // before that retry is applied (hosts dispatch transform fires only
+    // after setup returns).
+    let getCalls = 0
+    state.modelGet = () => (getCalls++ >= 1 ? { id: "probe-alpha", providerID: "probe-prov" } : undefined)
+
+    const teardown = await plugin.setup(c)
+    expect(typeof teardown).toBe("function")
+
+    // Deferred completion registers asynchronously — bounded poll, no sleeps.
+    await waitFor(() =>
+      state.agentUpdates.length > 0 &&
+      state.commandNames.length >= 3 &&
+      ["hook", "tools", "commands", "agents"].every((name) => state.created.includes(name)),
+    )
+
+    const update = state.agentUpdates.find((u) => u.id === advisorAgentID("skeptic"))
+    expect(update).toBeDefined()
+    expect(update!.id).toBe("advisor/skeptic")
+    expect(update!.fields.model).toEqual({ id: "probe-alpha", providerID: "probe-prov", variant: undefined })
+    expect(update!.fields.hidden).toBe(true)
+
+    expect(state.commandNames).toEqual(expect.arrayContaining(["advisor-status", "advisor-review", "advisor-reset"]))
+
+    await teardown!()
+    expect(state.disposeCalls).toEqual(expect.arrayContaining(["hook", "tools", "commands", "agents"]))
+    // Every model-surface registration created during the deferred watch was disposed too.
+    expect(state.disposeCalls.filter((d) => d === "model").length).toBe(state.modelRegistrations)
+  })
+
+  it("registers nothing when no catalog surface exists and the model cannot resolve", async () => {
+    const { default: pluginWrapped } = await import("../src/index.js")
+    const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
+    const { c, state } = makePluginCtx()
+    // No catalog read surface at all: resolution must degrade to inert
+    // (no_model skip), never throw or leave partial registrations.
+    delete (c as Record<string, unknown>).model
+
+    const warns: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args.map((a) => String(a)).join(" ")) }
+    let teardown: (() => Promise<void>) | void
+    try {
+      teardown = await plugin.setup(c)
+      // The deferred completion settles on its own — bounded poll on the
+      // diagnostics warning it emits.
+      await waitFor(() => warns.some((w) => w.includes('Skipped "Skeptic": no model configured')))
+    } finally {
+      console.warn = originalWarn
+    }
+
+    // Inert path: setup still returns a teardown function (deferred path),
+    // which must run clean; nothing else was registered.
+    expect(typeof teardown).toBe("function")
+    expect(state.agentUpdates).toHaveLength(0)
+    expect(state.commandNames).toHaveLength(0)
+    expect(state.created).toHaveLength(0)
+    expect(warns.filter((w) => w.includes('Skipped "Skeptic": no model configured')).length).toBe(1)
+
+    await teardown!()
+    expect(state.disposeCalls).toHaveLength(0)
   })
 })

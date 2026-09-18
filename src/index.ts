@@ -67,14 +67,13 @@ const plugin: Plugin = {
 
     const disposers: Array<{ dispose: () => Promise<void> }> = []
     let agentResult: AdvisorRegistrationResult | null = null
+    let eventsPromise: Promise<void> | undefined
+    let alive = true
 
-    try {
-      // Register advisor agents (hidden, deny-all, model resolved)
-      agentResult = await registerAdvisorAgents(context, options)
-      disposers.push(agentResult)
-
-      // Log skipped advisors for diagnostics
-      for (const skip of agentResult.skipped) {
+    // Log skipped advisors for diagnostics. Shared by the inline path and the
+    // deferred completion chain (a deferred result starts with an empty list).
+    const logSkips = (skipped: AdvisorRegistrationResult["skipped"]): void => {
+      for (const skip of skipped) {
         if (skip.reason === "no_model") {
           console.warn(`[opencode.advisors] Skipped "${skip.advisor.name}": no model configured (no_model state)`)
         } else if (skip.reason === "unresolved_variant") {
@@ -83,6 +82,56 @@ const plugin: Plugin = {
           console.warn(`[opencode.advisors] Skipped "${skip.advisor.name}": followPrimary is deferred until model-specific session reuse is proven`)
         }
       }
+    }
+
+    try {
+      // Register advisor agents (hidden, deny-all, model resolved). The
+      // controller signal ties the catalog watch's background retries to
+      // plugin teardown.
+      agentResult = await registerAdvisorAgents(context, options, { signal: controller.signal })
+      disposers.push(agentResult)
+
+      if (agentResult.deferred !== undefined) {
+        // Deferred catalog resolution: hosts dispatch transform callbacks only
+        // after plugin setup returns, so setup must not block on them. The
+        // watch's bounded background retries settle the deferred result;
+        // register the dependent surfaces then and return teardown now. The
+        // completion chain logs the final skip list exactly once.
+        const deferredCompletion = agentResult.deferred
+          .then(async (final) => {
+            logSkips(final.skipped)
+            if (final.resolved.length === 0) return
+            try {
+              const hook = await context.session.hook("context", (event) => runtime.onContext(event))
+              if (alive) disposers.push(hook)
+              else await hook.dispose()
+              const tools = await registerAdvisorTools(context, runtime, getDump)
+              if (alive) disposers.push(tools)
+              else await tools.dispose()
+              const commands = await registerAdvisorCommands(pluginCtx)
+              if (alive) disposers.push(commands)
+              else await commands.dispose()
+              eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
+            } catch (err) {
+              // Registration failures degrade to inert — sanitized, never raw stacks.
+              console.error(`[opencode.advisors] ${err instanceof Error ? err.message : String(err)}`)
+              controller.abort()
+            }
+          })
+          .catch(() => {})
+
+        // ── Teardown: deterministic abort/stop/dispose ─────────────────────
+        return async () => {
+          alive = false
+          controller.abort()
+          await deferredCompletion
+          await runtime.stopEvents()
+          try { await eventsPromise } catch { /* stream already closed */ }
+          await cleanup(disposers, controller, runtime)
+        }
+      }
+
+      logSkips(agentResult.skipped)
 
       // If no advisors were resolved, skip runtime setup (no-op)
       if (agentResult.resolved.length === 0) {
@@ -98,18 +147,18 @@ const plugin: Plugin = {
       const tools = await registerAdvisorTools(context, runtime, getDump)
       disposers.push(tools)
 
-      // Register optional prompt-template commands
+      // Register optional advisor commands (callback commands posting a synthetic instruction)
       const commands = await registerAdvisorCommands(pluginCtx)
       disposers.push(commands)
 
       // Start event consumption (background, never awaited)
-      const events = runtime.consumeEvents(context.event.subscribe(), controller.signal)
+      eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
 
       // ── Teardown: deterministic abort/stop/dispose ───────────────────────
       return async () => {
         controller.abort()
         await runtime.stopEvents()
-        try { await events } catch { /* stream already closed */ }
+        try { await eventsPromise } catch { /* stream already closed */ }
         await cleanup(disposers, controller, runtime)
       }
     } catch (err) {

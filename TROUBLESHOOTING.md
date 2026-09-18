@@ -193,6 +193,34 @@ If any step fails, **do not** create a legacy file-plugin shim. Fix the failure 
 
 ---
 
+## Plugin is `active` but no advisor agents or commands appear
+
+Symptom: the plugin reports `active`, but the `advisor-status`, `advisor-review`,
+and `advisor-reset` commands are missing and no advisor agent is registered.
+
+Cause: every advisor needs a resolvable model reference at setup. The catalog
+snapshot reads the provider list first, and that list omits config-defined
+providers entirely and can lag models populated after plugin setup (for example
+models added by a discovery plugin). Unresolved references skip the advisor, and
+setup stops before registering agents, the session hook, tools, and commands.
+
+Fix behavior: when the provider-list snapshot cannot resolve a configured
+reference, the plugin retries the direct model lookup on a bounded window
+(fresh transform reads with backoff for up to 20 s), so late-populated models
+still register; a model that never appears is skipped safely.
+
+Check, in order:
+
+1. Service log skip lines — `Skipped "…": no model configured (no_model state)`
+   or `model variant not found in catalog` — they name the advisor and reason.
+2. `GET /api/model` — confirm the referenced provider/model (and `#variant`
+   when the ref has one) exists.
+3. Reload — editing the plugin registration in `opencode.json` hot-reloads
+   plugins without a restart; if the service keeps the old behavior, restart
+   it (restarts drop running sessions).
+
+---
+
 ## File locations reference
 
 | What | Path |
@@ -212,3 +240,4 @@ If any step fails, **do not** create a legacy file-plugin shim. Fix the failure 
 ## Changelog
 
 - 2026-07-27: Initial doc. Recorded incident where `advisors-v2.ts` shim pointed at unbuilt `.ts` source, causing `Failed to drain Session` crashes and silent chat failure. Fix: remove shim, build plugin before re-adding.
+- 2026-09-18: Model-resolution fallback. The provider-list snapshot omits config-defined providers and can lag models populated after setup; configured references it cannot resolve are now retried via direct draft reads on a bounded window (fresh transform registrations with backoff, up to 20 s). Late-populated models now register, unreachable models still skip safely, and every transform registration is disposed so hot-reloaded setups do not accumulate them.

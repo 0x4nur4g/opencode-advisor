@@ -69,22 +69,24 @@ export interface AgentDraftLite {
   update(id: string, update: (agent: AgentRecordLite) => void): void
 }
 
-/** Command record handed to `ctx.command.transform` update callbacks. */
-export interface CommandRecordLite {
-  name: string
-  template?: string
-  description?: string
-  [key: string]: unknown
-}
-
+/** Command registration draft handed to `ctx.command.transform` callbacks (add-callback form). */
 export interface CommandDraftLite {
-  get(name: string): unknown
-  update(name: string, update: (command: CommandRecordLite) => void): void
+  add(command: {
+    name: string
+    description: string
+    execute: (context: { sessionID?: string }) => void | Promise<void>
+  }): void
 }
 
 /** Tool registration draft handed to `ctx.tool.transform` callbacks. */
 export interface ToolTransformDraftLite {
-  add(name: string, tool: unknown, options?: { group?: string; codemode?: boolean }): void
+  add(tool: {
+    name: string
+    description: string
+    input: unknown
+    execute: (...args: any[]) => unknown
+    options?: { namespace?: string; codemode?: boolean; permission?: unknown }
+  }): void
 }
 
 /** Session extension surface (host-injected beta line; typed adapter in context.ts). */
