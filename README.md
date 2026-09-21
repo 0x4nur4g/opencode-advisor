@@ -150,6 +150,25 @@ The root `index.ts` re-exports all three from `src/index.ts`.
 - `followPrimary: true` is accepted in config but advisors using it are skipped until model-specific session reuse is proven.
 - `WATCHDOG.yml` roster discovery (`src/roster.ts`) is implemented but not wired into the runtime (Phase 2).
 
+### Advisor tool capabilities
+
+Every advisor gets the read-only investigation tools `read`, `glob`, and
+`grep` so it can verify the primary agent's claims against the real
+repository. `bash`, `edit`, `write`, and all mutating tools stay denied.
+
+Network tools are opt-in per advisor:
+
+```jsonc
+{ "name": "Researcher", "network": true }
+```
+
+`network` defaults to `false`. The advisor reviews untrusted transcript
+content; with network egress, injected instructions in that content can
+steer it to exfiltrate file secrets via fetch URLs or search queries
+(transcript redaction does not cover tool arguments). Opt in only if you
+accept that risk. Networked advisors get a policy addendum restricting
+what they may place into queries and URLs.
+
 ## Privacy
 
 A cross-provider advisor means your transcript data reaches another provider. The plugin skips binary content, applies best-effort pattern-based redaction (API keys, tokens, env-var assignments) before dispatch, and does not log full prompts by default.

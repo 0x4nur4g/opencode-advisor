@@ -867,6 +867,82 @@ describe("registration teardown", () => {
     await reg.dispose()
   })
 
+  it("advisor agents get read-only tools and no network tools by default", async () => {
+    const updates: Array<{ id: string; agent: Record<string, unknown> }> = []
+    const c = mockCtx({
+      agent: {
+        transform: async (apply: (agents: any) => void) => {
+          apply({
+            update: (id: string, fn: (agent: any) => void) => {
+              const agent: Record<string, unknown> = {}
+              fn(agent)
+              updates.push({ id, agent })
+            },
+          })
+          return { dispose: async () => {} }
+        },
+      },
+      catalog: mockCatalog(),
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const reg = await registerAdvisorAgents(c, opts)
+    expect(updates).toHaveLength(1)
+    const perms = updates[0].agent.permissions as Array<{ action: string; resource?: string; effect: string }>
+    expect(perms[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
+    const allowed = perms.filter((p) => p.effect === "allow").map((p) => p.action)
+    expect(allowed).toEqual(["read", "glob", "grep"])
+    expect(updates[0].agent.system).not.toContain("Network tools are enabled")
+    await reg.dispose()
+  })
+
+  it("advisor agents with network:true get websearch/webfetch and the network policy addendum", async () => {
+    const updates: Array<{ id: string; agent: Record<string, unknown> }> = []
+    const c = mockCtx({
+      agent: {
+        transform: async (apply: (agents: any) => void) => {
+          apply({
+            update: (id: string, fn: (agent: any) => void) => {
+              const agent: Record<string, unknown> = {}
+              fn(agent)
+              updates.push({ id, agent })
+            },
+          })
+          return { dispose: async () => {} }
+        },
+      },
+      catalog: mockCatalog(),
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [
+        { name: "Researcher", network: true },
+        { name: "Skeptic" },
+      ],
+    })
+    const reg = await registerAdvisorAgents(c, opts)
+    expect(updates).toHaveLength(2)
+    const byId = new Map(updates.map((u) => [u.id, u.agent]))
+    const researcher = byId.get("advisor/researcher")!
+    const skeptic = byId.get("advisor/skeptic")!
+    const researcherAllowed = (researcher.permissions as Array<{ action: string; resource?: string; effect: string }>)
+      .filter((p) => p.effect === "allow")
+      .map((p) => p.action)
+    expect(researcherAllowed).toEqual(["read", "glob", "grep", "websearch", "webfetch"])
+    expect(String(researcher.system)).toContain("Network tools are enabled")
+    expect(String(researcher.system)).toContain("Never place file contents, secrets")
+    const skepticAllowed = (skeptic.permissions as Array<{ action: string; resource?: string; effect: string }>)
+      .filter((p) => p.effect === "allow")
+      .map((p) => p.action)
+    expect(skepticAllowed).toEqual(["read", "glob", "grep"])
+    expect(String(skeptic.system)).not.toContain("Network tools are enabled")
+    await reg.dispose()
+  })
+
   it("every registration disposer runs when plugin teardown is invoked", async () => {
     const { default: pluginWrapped } = await import("../src/index.js")
     const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }

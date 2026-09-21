@@ -3,7 +3,7 @@ import type { RuntimePluginContext, ResolvedModel, SnapshotWaitOptions, CatalogS
 import { raceResolved, watchCatalog } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import { advisorAgentID } from "./options.js"
-import { BASE_POLICY } from "./prompt.js"
+import { advisorSystemPolicy } from "./prompt.js"
 
 /** How long setup may block on first transform fires. Hosts dispatch
  *  transform callbacks only after plugin setup returns, so this stays
@@ -15,6 +15,52 @@ export interface ResolvedAdvisor {
   model: ResolvedModel
   /** Provenance: where the model came from */
   source: "persona-override" | "advisor-default"
+}
+
+/** A single agent permission rule: bare tool action name, resource, effect. */
+export interface AdvisorPermissionRule {
+  action: string
+  resource: string
+  effect: string
+}
+
+/** Read-only investigation tools granted to every advisor by default. */
+export const ADVISOR_READ_ONLY_TOOLS = ["read", "glob", "grep"] as const
+
+/** Network tools granted only with the per-advisor `network` opt-in. */
+export const ADVISOR_NETWORK_TOOLS = ["websearch", "webfetch"] as const
+
+/**
+ * Permission rules for one advisor agent. Host matching is last-match-wins,
+ * so the deny-all rule goes FIRST and the specific allows follow: those
+ * actions are allowed, everything else (edit, shell, write, ...) stays
+ * denied. The host removes a tool from the model's tool list when the last
+ * matching rule is `{resource:"*", effect:"deny"}`, so unmatched tools are
+ * dropped rather than merely denied.
+ */
+export function advisorPermissionRules(network: boolean): AdvisorPermissionRule[] {
+  const rules: AdvisorPermissionRule[] = [{ action: "*", resource: "*", effect: "deny" }]
+  for (const action of ADVISOR_READ_ONLY_TOOLS) {
+    rules.push({ action, resource: "*", effect: "allow" })
+  }
+  if (network) {
+    for (const action of ADVISOR_NETWORK_TOOLS) {
+      rules.push({ action, resource: "*", effect: "allow" })
+    }
+  }
+  return rules
+}
+
+/**
+ * Tool names an advisor may see: the read-only set for every advisor, plus
+ * the network tools only when that advisor opted in.
+ */
+export function advisorAllowedToolNames(network: boolean): Set<string> {
+  const names = new Set<string>(ADVISOR_READ_ONLY_TOOLS)
+  if (network) {
+    for (const action of ADVISOR_NETWORK_TOOLS) names.add(action)
+  }
+  return names
 }
 
 export interface AdvisorRegistrationResult {
@@ -30,15 +76,20 @@ export interface AdvisorRegistrationResult {
 }
 
 /**
- * Register hidden, deny-all advisor agents. Resolves effective models through
- * the live catalog before registration. Advisors with unresolved models are
- * skipped (no enabled unresolved advisor agent).
+ * Register hidden advisor agents. Resolves effective models through the live
+ * catalog before registration. Advisors with unresolved models are skipped
+ * (no enabled unresolved advisor agent).
  *
  * Model precedence:
  *   followPrimary: true > per-advisor model > plugin defaultModel > no_model
  *
- * Hidden advisor agents with deny-all permissions, mode all,
- * model only when resolved.
+ * Hidden advisor agents, mode all, model only when resolved. Permission rules
+ * are a deny-all rule first plus specific allows after it (host matching is
+ * last-match-wins): read/glob/grep for every advisor, and websearch/webfetch
+ * only when that advisor opts in with `network: true` (default false).
+ * Everything not explicitly allowed (edit, shell, write, ...) stays denied.
+ * If the host rejects the allow-list transform, registration degrades to the
+ * shipped pure deny-all shape, then to no registration — setup never crashes.
  *
  * Configured refs are watched through a persistent transform registration:
  * a short eager wait resolves sync-fire hosts inline, while deferred-fire
@@ -123,9 +174,9 @@ export async function registerAdvisorAgents(
             agent.description = `Passive reviewer: ${advisor.name}`
             agent.mode = "all"
             agent.hidden = true
-            agent.system = BASE_POLICY
+            agent.system = advisorSystemPolicy(advisor.network)
             agent.model = model.ref
-            agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
+            agent.permissions = advisorPermissionRules(advisor.network)
             // ProviderRequest is required by AgentV2Info but the host fills
             // defaults; we leave it as-is from the existing agent record.
             // Request field is required by the type but host-initialized

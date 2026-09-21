@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test"
 import { parseOptions, parseModelRef, slugify } from "../src/options.js"
+import { advisorPermissionRules } from "../src/agents.js"
 
 describe("parseOptions", () => {
   it("returns disabled when explicitly disabled", () => {
@@ -93,6 +94,39 @@ describe("parseOptions", () => {
   it("empty roster is valid", () => {
     const opts = parseOptions({ enabled: true, advisors: [] })
     expect(opts.advisors).toEqual([])
+  })
+
+  it("parses per-advisor network flag with strict bool validation", () => {
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [
+        { name: "Researcher", network: true },
+        { name: "Skeptic" },
+      ],
+    })
+    expect(opts.advisors[0].network).toBe(true)
+    expect(opts.advisors[1].network).toBe(false)
+    expect(() =>
+      parseOptions({
+        enabled: true,
+        advisors: [{ name: "Bad", network: "yes" as unknown as boolean }],
+      }),
+    ).toThrow(/network/)
+  })
+
+  it("advisorPermissionRules orders deny-all first and allows read tools by default", () => {
+    const rules = advisorPermissionRules(false)
+    expect(rules[0]).toEqual({ action: "*", resource: "*", effect: "deny" })
+    expect(rules.filter((r) => r.effect === "allow").map((r) => r.action)).toEqual(["read", "glob", "grep"])
+    const networked = advisorPermissionRules(true)
+    expect(networked.filter((r) => r.effect === "allow").map((r) => r.action)).toEqual([
+      "read",
+      "glob",
+      "grep",
+      "websearch",
+      "webfetch",
+    ])
   })
 
   it("registers the built-in Skeptic when advisors is omitted and enabled", () => {

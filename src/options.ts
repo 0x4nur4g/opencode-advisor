@@ -6,6 +6,8 @@ export interface AdvisorOptions {
   enabled?: boolean
   model?: string
   followPrimary?: boolean
+  /** Opt-in network tools (websearch/webfetch) for this advisor. Default false. */
+  network?: boolean
   instructions?: string
 }
 
@@ -55,6 +57,7 @@ export interface ParsedAdvisor {
   enabled: boolean
   model?: ParsedModelRef
   followPrimary: boolean
+  network: boolean
   instructions?: string
   builtin?: boolean
 }
@@ -214,7 +217,7 @@ const KNOWN_REVIEW_KEYS = new Set(["mode", "maxParallel", "timeoutMs", "maxInput
 const KNOWN_DELIVERY_KEYS = new Set(["immuneTurns", "wakeOnTerminalBlocker", "hardInterruptBlockers"])
 const KNOWN_GUIDANCE_KEYS = new Set(["discoverWatchdog", "ompPaths"])
 const KNOWN_LOGGING_KEYS = new Set(["level", "retainUpdates"])
-const KNOWN_ADVISOR_KEYS = new Set(["name", "enabled", "model", "followPrimary", "instructions"])
+const KNOWN_ADVISOR_KEYS = new Set(["name", "enabled", "model", "followPrimary", "network", "instructions"])
 
 function checkKeys(obj: Record<string, unknown>, known: Set<string>, path: string): string | undefined {
   for (const key of Object.keys(obj)) {
@@ -257,6 +260,7 @@ const BUILTIN_ADVISOR: ParsedAdvisor = {
   slug: "skeptic",
   enabled: true,
   followPrimary: false,
+  network: false,
   builtin: true,
   instructions:
     "You are the Skeptic: a rigorous reviewer who trusts nothing unverified. Challenge the primary agent's assumptions, especially unstated ones. Verify concrete claims against the transcript and repository evidence before accepting them. Flag material risks: wrong direction, silent data loss, security exposure, broken contracts, and unhandled failure paths. When a claim depends on missing evidence or a missing test, name exactly what is missing. Prefer silence over speculation; never accept \"should work\" in place of proof.",
@@ -438,6 +442,11 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
       followPrimary = requireBool(a.followPrimary, `options.advisors[${i}].followPrimary`)
     }
 
+    let network = false
+    if (a.network !== undefined) {
+      network = requireBool(a.network, `options.advisors[${i}].network`)
+    }
+
     if (followPrimary && aModel) {
       throw new Error(`options.advisors[${i}]: model and followPrimary are mutually exclusive`)
     }
@@ -450,7 +459,7 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
       instructions = a.instructions
     }
 
-    advisors.push({ name: name.trim(), slug, enabled: aEnabled, model: aModel, followPrimary, instructions })
+    advisors.push({ name: name.trim(), slug, enabled: aEnabled, model: aModel, followPrimary, network, instructions })
   }
 
   // ── built-in default advisor ─────────────────────────────────────

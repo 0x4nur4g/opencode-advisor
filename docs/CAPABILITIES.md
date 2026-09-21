@@ -14,7 +14,7 @@ OpenCode server process and handles all advisor review logic.
 | Capability | Status | Notes |
 |---|---|---|
 | Plugin definition | implemented literal `{ id, setup }` default export | V2 entrypoint; no `Plugin.define` at runtime |
-| Hidden deny-all advisor agents | implemented `ctx.agent.transform` | One per persona, `hidden: true`, `permissions: deny-all` |
+| Hidden advisor agents with read-only tool allowlist | implemented `ctx.agent.transform` | One per persona, `hidden: true`, deny-all first + `read`/`glob`/`grep` allows; `websearch`/`webfetch` only with per-advisor `network: true`; mutating tools never allowed |
 | Built-in default advisor | implemented omitted `advisors` + `enabled: true` | One built-in "Skeptic" persona bound to `defaultModel`, marked `[builtin]` in `advisor-status`; explicit `advisors` array replaces the default entirely; explicit `[]` registers none |
 | Deterministic generation sessions | implemented sha256-based IDs | One per project+persona, root sessions (no parentID) |
 | Transient text generation | implemented `ctx.session.generate` | Reviewer inference path |
@@ -82,53 +82,44 @@ only in context, and cleanly removable. This is the #1 upstream request.
 
 ---
 
-## Phase 5: Read-Only Investigation Tools - Disabled
+## Phase 5: Read-Only Investigation Tools - Implemented (Gated)
 
-Phase 5 of the implementation plan calls for read-only investigation tools
-(`read`, `grep`, `glob`) granted to advisor personas. These are **intentionally
-disabled** in the current release.
+Advisors now receive **read-only investigation tools** (`read`, `glob`,
+`grep`) so they can verify the primary agent's claims against the real
+repository instead of trusting transcript text. Network tools
+(`websearch`, `webfetch`) are **opt-in per advisor** via `network: true`
+(default `false`).
 
-### Why disabled
+### Capability set
 
-1. **No child session lifecycle.** Advisor sessions are roots. Granting tools
-   to a root session that cannot be cleaned up, inspected, or linked to its
-   parent creates an unmanageable security surface.
+| Capability | Default | Opt-in |
+|---|---|---|
+| `read`, `glob`, `grep` | allowed | always on |
+| `websearch`, `webfetch` | denied | `network: true` |
+| `bash`, `edit`, `write`, everything else | denied | never |
 
-2. **No verified permission-exception behavior.** The agent's deny-all rules and
-   context-hook tool deletion form the current security boundary. The behavior
-   of narrow allow exceptions has not been verified end-to-end, so this release
-   does not weaken either control.
+Permission rules are deny-all first, then explicit allows (host matching
+is last-match-wins, so unmatched tools are dropped from the model's tool
+list entirely, not merely denied).
 
-3. **No managed tool-session lifecycle.** Advisor generations use separate root
-   sessions, but the plugin cannot parent, title, inspect, or remove them. Tool
-   use should not be enabled on sessions whose lifecycle cannot be managed.
+### Why network tools are opt-in
 
-4. **No tool mutability metadata.** Permission rules identify actions and
-   resources, but tools do not expose a stable read-only/mutating capability
-   classification. Any allowlist would require hand-maintained threat analysis.
+The advisor reviews untrusted transcript content. With network egress,
+injected instructions in reviewed content can steer the unsupervised
+advisor to fetch attacker-controlled URLs whose query strings carry
+repository context or file secrets it just read — transcript redaction
+covers the prompt path, **not** tool arguments. Local read tools cannot
+leave the machine; network egress is a side effect. Opting in accepts
+this risk; the policy addendum then instructs the advisor to prefer
+known documentation domains and to never place file contents or secrets
+into search queries or URLs.
 
-### What's needed before enabling
+### Stance on mutating tools
 
-1. **Child session lifecycle** (UPSTREAM section 1) - so advisor sessions can be
-   created as children, inspected, and cleaned up.
-
-2. **Verified permission boundaries** - end-to-end tests confirming that
-   `permissions: deny-all` + hook tool deletion creates a hermetic tool
-   boundary that cannot be bypassed by the model.
-
-3. **Tool session isolation** - a way to grant read-only tools to an advisor
-   session without exposing the primary's edit state, snapshots, or
-   conflict state.
-
-4. **Threat model** - a separate threat model for mutating tool grants,
-   which the spec explicitly requires before any mutating tools are
-   considered.
-
-### Current stance
-
-Advisors are **transcript-only reviewers**. They observe completed primary
-model steps and emit notes. They have zero tools. This is the safest
-default and the only verified-safe configuration. The plugin likewise
+`bash`/`edit`/`write` stay denied unconditionally: the advisor is an
+automated, unsupervised reviewer that fires every review cycle. A
+reviewer that mutates state is a second unsupervised actor, not an
+advisor. The plugin likewise
 registers no model-callable advisor tools: its only controls are the
 `advisor-status` and `advisor-reset` administrative commands, which read or
 mutate in-memory state and post synthetic notifications without any model
