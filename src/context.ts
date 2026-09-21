@@ -29,6 +29,8 @@ export interface SyntheticInput {
   text: string
   description?: string
   metadata?: Record<string, unknown>
+  /** Explicit host delivery mode; queue = FIFO promotion, steer = boundary steering. */
+  delivery?: "steer" | "queue"
   resume?: boolean
 }
 

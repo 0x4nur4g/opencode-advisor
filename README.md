@@ -83,6 +83,23 @@ queue inside the runtime, thresholds drain the queue, and advisory notes are
 delivered as synthetic session messages (`ctx.session.synthetic`). No tool call
 or manual trigger is involved.
 
+Advisory notes post with an explicit `delivery` mode. `queue` deliveries
+promote FIFO at the end of the next drain (one head promotes when the drain
+would otherwise end), so a queued advisory enters the transcript and the
+outbound model context of the successor turn, ordered after pending user
+turns; `steer` promotes at the next safe provider-turn boundary. An
+independent `resume` wake policy is selected by the severity/state matrix —
+the host default is never relied on. A failed post is retained as bounded
+post-only retry state and re-posted on later session events (no regeneration,
+FIFO: one attempt at emission plus at most 3 bounded retries — 4 total post
+attempts — before abandonment). Emission dedupe state commits only after
+durable admission, so a lost post never silently suppresses the note.
+
+Advisor sessions are created with the advisor's configured model bound
+explicitly at session creation (per-advisor override, else the plugin
+default) — hosts otherwise resolve a session's run model from the
+session/config default, which would leak the primary model into advisor runs.
+
 The only user-facing controls are two administrative commands:
 
 | Command | Effect |

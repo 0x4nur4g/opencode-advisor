@@ -4,8 +4,8 @@ import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import { deterministicSessionID, advisorAgentID } from "./options.js"
 import type { StepBuffer, ReviewUpdate } from "./transcript.js"
 import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
-import { createEmissionState, checkEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, shouldArmCooldown, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
-import type { EmissionState, EmittedNote } from "./emission.js"
+import { createEmissionState, checkEmission, commitEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, shouldArmCooldown, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
+import type { EmissionState, EmittedNote, AcceptedNote } from "./emission.js"
 import { runReview } from "./review.js"
 import { buildReviewerPrompt, BASE_POLICY } from "./prompt.js"
 import { discoverWatchdog } from "./guidance.js"
@@ -19,6 +19,12 @@ const SYNC_BACKLOG_MAX_WAIT_MS = 30_000
 
 /** Max synthetic ledger entries retained per primary. */
 const MAX_SYNTHETIC_LEDGER = 64
+
+/** Max failed advisory deliveries retained for post-only retry per primary. */
+const MAX_PENDING_DELIVERIES = 8
+
+/** Max post attempts per failed advisory delivery before abandonment. */
+const MAX_DELIVERY_ATTEMPTS = 3
 
 /** Max reconnect attempts before giving up on event stream. */
 const MAX_RECONNECT_ATTEMPTS = 5
@@ -145,6 +151,21 @@ function coalescePending(updates: ReviewUpdate[], maxInputChars: number): Coales
   }
   if (current) coalesced.push(current)
   return coalesced
+}
+
+/** Normalize a session event to a single payload view. Current hosts wrap
+ *  the payload fields under `event.data`; legacy hosts expose them
+ *  top-level. `data` fields win per-key, top-level fields fill gaps, and
+ *  the top-level `type` is always preserved. Version-independent. */
+function normalizeSessionEvent(event: Record<string, unknown>): Record<string, unknown> {
+  const data = event.data
+  if (data === undefined || data === null || typeof data !== "object") return event
+  const merged: Record<string, unknown> = { ...event }
+  for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+    if (key === "type") continue
+    merged[key] = value
+  }
+  return merged
 }
 
 // ── AdvisorRuntime ──
@@ -318,7 +339,9 @@ export class AdvisorRuntime {
     const type = event.type as string
     if (!type || !type.startsWith("session.")) return
 
-    const sessionID = event.sessionID as string
+    const payload = normalizeSessionEvent(event)
+
+    const sessionID = payload.sessionID as string
     if (!sessionID || this.isAdvisorSession(sessionID)) return
 
     const rt = this.primaries.get(sessionID)
@@ -326,6 +349,8 @@ export class AdvisorRuntime {
 
     // Skip events for plugin-owned sessions
     if (rt.pluginOwned) return
+
+    this.retryPendingDeliveries(rt)
 
     switch (type) {
       case "session.execution.started":
@@ -336,48 +361,48 @@ export class AdvisorRuntime {
         this.onExecutionEnded(rt, sessionID)
         break
       case "session.execution.interrupted": {
-        const reason = event.reason as string
+        const reason = payload.reason as string
         if (reason === "user") {
           this.onUserInterrupt(rt)
         }
         break
       }
       case "session.step.started": {
-        const assistantMessageID = event.assistantMessageID as string
+        const assistantMessageID = payload.assistantMessageID as string
         if (assistantMessageID) this.onStepStarted(rt, assistantMessageID)
         break
       }
       case "session.step.ended":
       case "session.step.failed": {
-        const assistantMessageID = event.assistantMessageID as string
+        const assistantMessageID = payload.assistantMessageID as string
         if (assistantMessageID) this.onStepEnded(rt, sessionID, assistantMessageID, type === "session.step.failed")
         break
       }
       case "session.text.ended": {
-        const assistantMessageID = event.assistantMessageID as string
-        const text = event.text as string
+        const assistantMessageID = payload.assistantMessageID as string
+        const text = payload.text as string
         if (assistantMessageID) this.onTextEnded(rt, assistantMessageID, text)
         break
       }
       case "session.reasoning.ended": {
-        const assistantMessageID = event.assistantMessageID as string
-        const text = event.text as string
+        const assistantMessageID = payload.assistantMessageID as string
+        const text = payload.text as string
         if (assistantMessageID) this.onReasoningEnded(rt, assistantMessageID, text)
         break
       }
       case "session.tool.called": {
-        const assistantMessageID = event.assistantMessageID as string
-        const callID = event.callID as string
-        const name = event.name as string
-        const input = event.input as Record<string, unknown>
+        const assistantMessageID = payload.assistantMessageID as string
+        const callID = payload.callID as string
+        const name = payload.name as string
+        const input = payload.input as Record<string, unknown>
         if (assistantMessageID && callID) this.onToolCalled(rt, assistantMessageID, callID, name, input)
         break
       }
       case "session.tool.success":
       case "session.tool.failed": {
-        const assistantMessageID = event.assistantMessageID as string
-        const callID = event.callID as string
-        if (assistantMessageID && callID) this.onToolResult(rt, assistantMessageID, callID, type === "session.tool.failed", event)
+        const assistantMessageID = payload.assistantMessageID as string
+        const callID = payload.callID as string
+        if (assistantMessageID && callID) this.onToolResult(rt, assistantMessageID, callID, type === "session.tool.failed", payload)
         break
       }
       case "session.compaction.ended":
@@ -389,7 +414,7 @@ export class AdvisorRuntime {
         break
       case "session.status": {
         // Track status transitions
-        const status = event.status as string
+        const status = payload.status as string
         if (status === "idle" || status === "completed") {
           rt.emission.status = "idle"
         }
@@ -545,17 +570,17 @@ export class AdvisorRuntime {
     buffer.tools.set(callID, { name, input: JSON.stringify(input).slice(0, 2000) })
   }
 
-  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, callID: string, failed: boolean, event: Record<string, unknown>): void {
+  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, callID: string, failed: boolean, payload: Record<string, unknown>): void {
     const buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) return
     const tool = buffer.tools.get(callID)
     if (!tool) return
     tool.failed = failed
     if (failed) {
-      const error = event.error as Record<string, unknown> | undefined
+      const error = payload.error as Record<string, unknown> | undefined
       tool.result = error ? JSON.stringify(error).slice(0, 2000) : "Error"
     } else {
-      const content = event.content as unknown[] | undefined
+      const content = payload.content as unknown[] | undefined
       if (content && content.length > 0) {
         const first = content[0] as Record<string, unknown>
         tool.result = (typeof first.text === "string" ? first.text : JSON.stringify(first)).slice(0, 4000)
@@ -575,6 +600,52 @@ export class AdvisorRuntime {
 
   private invalidateEpochLocked(rt: PrimaryRuntime): void {
     rt.epoch++
+    // Stale deliveries must never resurface after a history rewrite/epoch bump.
+    rt.pendingDelivery = []
+  }
+
+  // ── Pending delivery retry ───
+
+  /**
+   * Retry failed advisory deliveries on the next session lifecycle event.
+   * Post-only (no generation), FIFO, epoch-guarded, one attempt per event
+   * (no busy loop), bounded attempts, never throws into the host.
+   */
+  private retryPendingDeliveries(rt: PrimaryRuntime): void {
+    if (rt.deliveryRetrying || rt.pendingDelivery.length === 0) return
+    rt.deliveryRetrying = true
+    void (async () => {
+      try {
+        while (rt.pendingDelivery.length > 0) {
+          const entry = rt.pendingDelivery[0]
+          if (entry.epoch !== rt.epoch) { rt.pendingDelivery.shift(); continue }
+          const decision = decideDelivery(rt.emission, entry.severity, this.options.delivery.wakeOnTerminalBlocker)
+          if (!decision.deliver) break
+          try {
+            await this.ctx.session.synthetic({
+              sessionID: entry.sessionID,
+              text: entry.body,
+              description: entry.description,
+              metadata: entry.metadata,
+              delivery: decision.steer ? "steer" : "queue",
+              resume: decision.resume,
+            })
+          } catch {
+            if (entry.attempts >= MAX_DELIVERY_ATTEMPTS) {
+              rt.pendingDelivery.shift()
+              console.warn(`[opencode.advisors] Advisory delivery abandoned after ${entry.attempts} attempts (session ${entry.sessionID.slice(0, 8)})`)
+            } else {
+              entry.attempts += 1
+            }
+            return
+          }
+          rt.pendingDelivery.shift()
+          commitEmission(rt.emission, entry.notes)
+        }
+      } finally {
+        rt.deliveryRetrying = false
+      }
+    })()
   }
 
   // ── Queue processing ──
@@ -640,7 +711,11 @@ export class AdvisorRuntime {
     const sessionIDs = await this.getOrCreateAdvisorSessions(rt)
     const signal = this.abortSignal
 
-    const runAdvisor = async (advisor: ParsedAdvisor): Promise<EmittedNote | null> => {
+    // Dedupe keys accepted earlier in this same batch (uncommitted): reject
+    // intra-batch duplicates before any emission state is committed.
+    const batchSeen = new Set<string>()
+
+    const runAdvisor = async (advisor: ParsedAdvisor): Promise<AcceptedNote | null> => {
       const sessionID = sessionIDs.get(advisor.slug)
       if (!sessionID) return null
 
@@ -707,7 +782,7 @@ export class AdvisorRuntime {
           return null
         }
 
-        const result = checkEmission(rt.emission, advisor.name, response.severity, response.note, response.evidence)
+        const result = checkEmission(rt.emission, advisor.name, response.severity, response.note, response.evidence, batchSeen)
         if (!result) {
           if (metrics) recordSuppressed(metrics)
           if (health) recordSuccess(health)
@@ -715,8 +790,8 @@ export class AdvisorRuntime {
         }
 
         if (metrics) {
-          const deliveryRoute = `${batch.state}:${result.severity}`
-          recordAccepted(metrics, result.note.length + (result.evidence?.length ?? 0), result.severity, deliveryRoute)
+          const deliveryRoute = `${batch.state}:${result.note.severity}`
+          recordAccepted(metrics, result.note.note.length + (result.note.evidence?.length ?? 0), result.note.severity, deliveryRoute)
         }
         if (health) recordSuccess(health)
         return result
@@ -730,20 +805,25 @@ export class AdvisorRuntime {
     }
 
     // Run advisors in parallel batches respecting global semaphore
-    const notes: EmittedNote[] = []
+    const accepted: AcceptedNote[] = []
     const fanOutStart = performance.now()
 
     for (let i = 0; i < activeAdvisors.length; i += this.options.review.maxParallel) {
       const batchAdvisors = activeAdvisors.slice(i, i + this.options.review.maxParallel)
       const results = await Promise.all(batchAdvisors.map(runAdvisor))
       for (const r of results) {
-        if (r) notes.push(r)
+        if (r) {
+          accepted.push(r)
+          // Track for intra-batch dedupe (key is uncommitted until post succeeds).
+          batchSeen.add(r.dedupeKey)
+        }
       }
     }
 
-    if (notes.length === 0) return
+    if (accepted.length === 0) return
 
     // Build advisory and deliver
+    const notes: EmittedNote[] = accepted.map((a) => a.note)
     const updateID = `adv_${createHash("sha256").update(batch.assistantMessageIDs.join(":") + Date.now()).digest("hex").slice(0, 12)}`
     const body = buildAdvisoryBody(updateID, notes)
     const description = buildAdvisoryDescription(notes)
@@ -761,7 +841,41 @@ export class AdvisorRuntime {
       rt.emission.cooldownRemaining = this.options.delivery.immuneTurns
     }
 
-    // Record synthetic in ledger
+    // Explicit delivery mode + wake policy from the severity/state matrix;
+    // never rely on the host's default delivery behavior.
+    if (!decision.deliver) return
+
+    try {
+      await this.ctx.session.synthetic({
+        sessionID: batch.sessionID,
+        text: body,
+        description,
+        metadata,
+        delivery: decision.steer ? "steer" : "queue",
+        resume: decision.resume,
+      })
+    } catch {
+      // Delivery failure is non-fatal — primary continues; retain bounded
+      // post-only retry state (emission state is NOT committed on failure).
+      rt.pendingDelivery.push({
+        sessionID: batch.sessionID,
+        updateID,
+        assistantMessageID: batch.assistantMessageIDs[0],
+        body,
+        description,
+        metadata,
+        severity: maxSeverity,
+        notes: accepted,
+        epoch: rt.epoch,
+        attempts: 1,
+      })
+      while (rt.pendingDelivery.length > MAX_PENDING_DELIVERIES) rt.pendingDelivery.shift()
+      console.warn(`[opencode.advisors] Advisory delivery deferred; retry scheduled (session ${batch.sessionID.slice(0, 8)})`)
+      return
+    }
+
+    // Success: commit emission state and record the ledger only now.
+    commitEmission(rt.emission, accepted)
     rt.syntheticLedger.push({
       updateID,
       sessionID: batch.sessionID,
@@ -771,18 +885,6 @@ export class AdvisorRuntime {
     })
     while (rt.syntheticLedger.length > MAX_SYNTHETIC_LEDGER) {
       rt.syntheticLedger.shift()
-    }
-
-    try {
-      await this.ctx.session.synthetic({
-        sessionID: batch.sessionID,
-        text: body,
-        description,
-        metadata,
-        resume: decision.resume,
-      })
-    } catch {
-      // Delivery failure is non-fatal — primary continues
     }
 
     // Emit health notice on transition to quota_exhausted or halted
@@ -836,7 +938,6 @@ export class AdvisorRuntime {
       if (health.healthNoticeEmitted) continue
 
       if (health.state === "quota_exhausted" || health.state === "halted") {
-        health.healthNoticeEmitted = true
         try {
           await this.ctx.session.synthetic({
             sessionID,
@@ -847,8 +948,11 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
             resume: false,
           })
         } catch {
-          // Non-fatal
+          // Post failed — leave healthNoticeEmitted=false so the next
+          // transition attempt re-tries naturally.
+          continue
         }
+        health.healthNoticeEmitted = true
       }
     }
   }
@@ -871,13 +975,22 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
       // This prevents the session from triggering self-review
       this.advisorSessions.add(id)
 
+      // Sessions are process-local (a service restart clears them), so the
+      // create-time model binding below covers every deployment — there is no
+      // need for a switchModel backfill on later reviews.
       let ready = false
+      // Effective ref guaranteed non-null by the gate above.
+      const modelRef = advisor.model ?? this.options.defaultModel
       // Bound both RPCs so a hung host can't pin the queue's processing flag
       // forever. On timeout, leave ready=false so a later review retries.
       const created = await boundedCall(
         this.ctx.session.create({
           id,
           agent: advisorAgentID(advisor.slug),
+          // Bind the advisor's resolved model explicitly: hosts resolve a
+          // session's run model as session.model ?? config default, so without
+          // this the advisor session would inherit the primary/default model.
+          model: modelRef === undefined ? undefined : { id: modelRef.modelID, providerID: modelRef.providerID, variant: modelRef.variant },
           location: { directory: rt.sessionDir },
         }) as Promise<unknown>,
         this.rpcTimeoutMs,
@@ -938,6 +1051,8 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         primaryAgent: "",
         primaryModel: { id: "", providerID: "" },
         pluginOwned: false,
+        pendingDelivery: [],
+        deliveryRetrying: false,
       }
       this.primaries.set(sessionID, rt)
     }
@@ -1113,6 +1228,22 @@ export interface SyntheticLedgerEntry {
   timestamp: number
 }
 
+// ── Pending delivery (post-only retry) ───
+/** Post-only retry state for a failed advisory delivery. No queue entry,
+ *  no regeneration — re-posting the already-built advisory body. */
+interface PendingDelivery {
+  sessionID: string
+  updateID: string
+  assistantMessageID: string
+  body: string
+  description: string
+  metadata: Record<string, unknown>
+  severity: Severity
+  notes: AcceptedNote[]
+  epoch: number
+  attempts: number
+}
+
 // ── Per-primary runtime ───
 export interface PrimaryRuntime {
   sessionID: string
@@ -1138,6 +1269,10 @@ export interface PrimaryRuntime {
   primaryModel: { id: string; providerID: string; variant?: string }
   /** Plugin-owned marker: true when this session is owned by the plugin. */
   pluginOwned: boolean
+  /** Failed advisory posts awaiting post-only retry (FIFO, epoch-guarded). */
+  pendingDelivery: PendingDelivery[]
+  /** Reentrancy guard: one retry sweep per session event. */
+  deliveryRetrying: boolean
 }
 
 // ── Global generation semaphore ──

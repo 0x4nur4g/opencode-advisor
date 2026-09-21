@@ -187,6 +187,29 @@ These proposals are ordered by impact on the advisor plugin:
 
 ---
 
+## Runtime compatibility notes (plugin-side, no host change needed)
+
+- Session-event payload fields may arrive wrapped under `event.data`; the
+  runtime normalizes that shape and the legacy top-level shape into a single
+  payload view (`data` fields win per key; the top-level `type` is preserved).
+- `ctx.session.synthetic` delivery is never left to the host default: advisory
+  posts pass an explicit `delivery` (`queue` = FIFO promotion at the end of the
+  next drain — one head promotes when the drain would otherwise end, so a
+  queued advisory lands in the transcript and outbound model context of the
+  successor turn, after pending user turns; `steer` = promote at the next safe
+  provider-turn boundary) plus an independent `resume` wake policy from the
+  severity/state matrix. A failed post is retried post-only on later session
+  events (one attempt at emission plus at most 3 bounded retries — 4 total
+  post attempts — before abandonment) and emission dedupe commits only after
+  the post is admitted.
+- Advisor model binding happens at the create boundary, not at generate: hosts
+  resolve a session's run model as `session.model ?? config default`, so
+  advisor sessions are created with the configured provider/model/variant
+  passed as the create-time `model` field. `ctx.session.generate` accepts only
+  `sessionID` + `prompt` and cannot carry a model.
+
+---
+
 ## Version Tracking
 
 - **Target:** OpenCode V2 (the plugin uses ambient local types; zero runtime package dependencies)

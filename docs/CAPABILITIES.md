@@ -20,7 +20,7 @@ OpenCode server process and handles all advisor review logic.
 | Event-driven step review | implemented `ctx.event.subscribe` | Volatile event stream with reconnect |
 | Context hook resync | implemented `ctx.session.hook("context")` | Fingerprint-based cursor, transcript isolation |
 | Durable synthetic advice | implemented `ctx.session.synthetic` | XML body + description + metadata |
-| Severity-aware delivery | implemented queue/steer/resume matrix | nit/concern/blocker with cooldown |
+| Severity-aware delivery | implemented explicit `delivery`/`resume` fields + post-only failure retry | nit/concern/blocker matrix with cooldown; advisory posts never rely on the host delivery default; a failed post is attempted once at emission plus at most 3 bounded retries on later session events (4 total post attempts) before abandonment — post-only, no regeneration — and dedupe commits only after successful admission |
 | Noise/dedupe suppression | implemented NFKC, FIFO, strict escalation | Code-enforced, not prompt-dependent |
 | Hazard quarantine | implemented provenance-aware blocklist | Output-only directives without matching evidence |
 | Secret redaction | implemented regex-based | PATs, API keys, JWTs, env vars |
@@ -30,7 +30,7 @@ OpenCode server process and handles all advisor review logic.
 | Health state machine | implemented disabled->ready->running->halted | Quota classification, health notices |
 | Estimated usage | implemented char/4 tokens | Labeled as estimates |
 | Commands: status/reset | implemented direct callback commands | `advisor-status` and `advisor-reset` read/mutate in-memory runtime state and deliver a notification via `ctx.session.synthetic`; notifications posted `resume:false` (recorded without scheduling execution — zero generation on invocation); zero model generation, no tool call. No model-callable tools |
-| Model resolution | implemented precedence: per-advisor > default > no_model | `followPrimary` accepted in config but deferred (skipped as follow_primary). Unresolved model = no_model, not silent fallback |
+| Model resolution | implemented precedence: per-advisor > default > no_model | `followPrimary` accepted in config but deferred (skipped as follow_primary). Unresolved model = no_model, not silent fallback. The resolved ref is bound explicitly on the advisor session at creation (create-time `model: { id, providerID, variant? }`) — hosts resolve a session's run model from the session/config default otherwise — and `ctx.session.generate` accepts only sessionID+prompt, so binding must happen at the create boundary |
 
 ---
 

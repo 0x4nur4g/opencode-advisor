@@ -5,6 +5,8 @@ import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { parseOptions, advisorAgentID } from "../src/options.js"
 import { AdvisorRuntime } from "../src/runtime.js"
+import { checkEmission } from "../src/emission.js"
+import type { EmissionState } from "../src/emission.js"
 import { ctx, snapshotCatalog, watchCatalog } from "../src/context.js"
 import { buildReviewerPrompt, BASE_POLICY } from "../src/prompt.js"
 import { discoverWatchdog } from "../src/guidance.js"
@@ -507,11 +509,11 @@ describe("runReview abort handling", () => {
 
 describe("AdvisorRuntime session creation", () => {
   it("passes agent and location to session.create and does not duplicate on second review", async () => {
-    const createCalls: { id?: string; agent?: string; location?: { directory: string } }[] = []
+    const createCalls: { id?: string; agent?: string; model?: { id: string; providerID: string; variant?: string }; location?: { directory: string } }[] = []
     const c = mockCtx({
       session: {
         hook: async () => ({ dispose: async () => {} }),
-        create: async (input?: { id?: string; agent?: string; location?: { directory: string } }) => {
+        create: async (input?: { id?: string; agent?: string; model?: { id: string; providerID: string; variant?: string }; location?: { directory: string } }) => {
           createCalls.push(input ?? {})
           return { id: input?.id ?? "ses_new" }
         },
@@ -560,6 +562,8 @@ describe("AdvisorRuntime session creation", () => {
 
     expect(createCalls.length).toBe(1)
     expect(createCalls[0].agent).toBe("advisor/skeptic")
+    // Configured ref: defaultModel "anthropic/claude-sonnet-4-5#medium".
+    expect(createCalls[0].model).toEqual({ id: "claude-sonnet-4-5", providerID: "anthropic", variant: "medium" })
     expect(createCalls[0].location?.directory).toBe("/test/project")
   })
 
@@ -622,10 +626,14 @@ describe("AdvisorRuntime session creation", () => {
 
   it("generates against the created advisor session ID", async () => {
     const generateCalls: { sessionID: string; prompt: string }[] = []
+    const createCalls: { id?: string; model?: { id: string; providerID: string; variant?: string } }[] = []
     const c = mockCtx({
       session: {
         hook: async () => ({ dispose: async () => {} }),
-        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        create: async (input?: { id?: string; model?: { id: string; providerID: string; variant?: string } }) => {
+          createCalls.push(input ?? {})
+          return { id: input?.id ?? "ses_new" }
+        },
         get: async () => ({ location: { directory: "/test/project" } }),
         generate: async (input: { sessionID: string; prompt: string }) => {
           generateCalls.push(input)
@@ -667,6 +675,9 @@ describe("AdvisorRuntime session creation", () => {
     expect(generateCalls.length).toBe(1)
     expect(generateCalls[0].sessionID).toMatch(/^ses_advisor_/)
     expect(generateCalls[0].prompt).toContain("advisor-policy")
+    // Configured ref: defaultModel "anthropic/claude-sonnet-4-5#medium".
+    expect(createCalls).toHaveLength(1)
+    expect(createCalls[0].model).toEqual({ id: "claude-sonnet-4-5", providerID: "anthropic", variant: "medium" })
   })
 })
 
@@ -2050,5 +2061,487 @@ describe("setup registration via direct lookup", () => {
 
     await teardown!()
     expect(state.disposeCalls).toHaveLength(0)
+  })
+})
+
+describe("event envelope normalization", () => {
+  const envelopeOpts = () => parseOptions({
+    enabled: true,
+    defaultModel: "anthropic/claude-sonnet-4-5#medium",
+    advisors: [{ name: "Skeptic" }],
+  })
+
+  it("wrapped event.data envelope drives the automatic pipeline", async () => {
+    const createCalls: string[] = []
+    const generateCalls: Array<{ sessionID: string; prompt: string }> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => {
+          if (input?.id) createCalls.push(input.id)
+          return { id: input?.id ?? "ses_new" }
+        },
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const runtime = new AdvisorRuntime(c, envelopeOpts())
+    const sessionID = "ses_env_wrapped"
+    await seedPrimary(runtime, sessionID)
+
+    async function* stream() {
+      yield { type: "session.execution.started", data: { sessionID } }
+      yield { type: "session.step.started", data: { sessionID, assistantMessageID: "m1" } }
+      yield { type: "session.text.ended", data: { sessionID, assistantMessageID: "m1", text: "wrapped work" } }
+      yield { type: "session.step.ended", data: { sessionID, assistantMessageID: "m1" } }
+      yield { type: "session.execution.succeeded", data: { sessionID } }
+    }
+
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 25))
+
+    expect(createCalls.length).toBeGreaterThanOrEqual(1)
+    expect(createCalls[0]).toMatch(/^ses_advisor_/)
+    expect(generateCalls.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it("hybrid envelope prefers data fields over top-level fields", async () => {
+    const c = mockCtx()
+    const runtime = new AdvisorRuntime(c, envelopeOpts())
+    const sessionID = "ses_env_hybrid"
+    await seedPrimary(runtime, sessionID)
+
+    // Top-level reason says "shutdown"; the wrapped data field says "user".
+    // The data field must win, so the user-interrupt path is taken.
+    async function* stream() {
+      yield {
+        type: "session.execution.interrupted",
+        sessionID,
+        reason: "shutdown",
+        data: { sessionID, reason: "user" },
+      }
+    }
+    await runtime.consumeEvents(stream())
+
+    const rt = (runtime as unknown as { primaries: Map<string, { emission: { userInterrupted: boolean } }> })
+      .primaries.get(sessionID)!
+    expect(rt.emission.userInterrupted).toBe(true)
+  })
+})
+
+describe("passive injection end-to-end", () => {
+  const ADVISE_NOTE = "Narrow the catch block to the failing branch"
+
+  type SyntheticRecord = {
+    sessionID: string
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+    delivery?: string
+    resume?: boolean
+  }
+
+  interface RtInternals {
+    emission: EmissionState
+    pendingDelivery: Array<{ updateID: string; attempts: number }>
+    deliveryRetrying: boolean
+  }
+
+  function internals(runtime: AdvisorRuntime, sessionID: string): RtInternals {
+    return (runtime as unknown as { primaries: Map<string, RtInternals> }).primaries.get(sessionID)!
+  }
+
+  const SETTLE = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await SETTLE(5)
+    }
+  }
+
+  const injectOpts = () => parseOptions({
+    enabled: true,
+    defaultModel: "anthropic/claude-sonnet-4-5#medium",
+    advisors: [{ name: "Skeptic" }],
+  })
+
+  /** Mock host whose generate returns a real advise response (parser schema:
+   *  {action:"advise", severity, note, evidence?}). */
+  function adviseCtx(
+    synthetic: (input: SyntheticRecord) => Promise<void>,
+    noteFor: (call: number) => string = () => ADVISE_NOTE,
+  ) {
+    const generateCalls: Array<{ sessionID: string; prompt: string }> = []
+    const createCalls: string[] = []
+    let call = 0
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => {
+          if (input?.id) createCalls.push(input.id)
+          return { id: input?.id ?? "ses_new" }
+        },
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: JSON.stringify({ action: "advise", severity: "concern", note: noteFor(call++) }) }
+        },
+        synthetic,
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    return { c, generateCalls, createCalls }
+  }
+
+  async function* lifecycle(
+    sessionID: string,
+    msgID: string,
+    text = "work",
+    tail: Array<Record<string, unknown>> = [],
+  ) {
+    yield { type: "session.execution.started", data: { sessionID } }
+    yield { type: "session.step.started", data: { sessionID, assistantMessageID: msgID } }
+    yield { type: "session.text.ended", data: { sessionID, assistantMessageID: msgID, text } }
+    for (const ev of tail) yield ev
+    yield { type: "session.step.ended", data: { sessionID, assistantMessageID: msgID } }
+  }
+
+  async function* singleEvent(event: Record<string, unknown>) {
+    yield event
+  }
+
+  it("advisory post steers a running-session concern (explicit delivery)", async () => {
+    const synthetics: SyntheticRecord[] = []
+    const { c } = adviseCtx(async (input) => { synthetics.push(input) })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_running"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+    expect(post.text).toContain(ADVISE_NOTE)
+    expect(post.metadata?.updateID).toBeTruthy()
+  })
+
+  it("advisory post queues (never steers/resumes) after a user interrupt", async () => {
+    const synthetics: SyntheticRecord[] = []
+    const { c } = adviseCtx(async (input) => { synthetics.push(input) })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_interrupted"
+    await seedPrimary(runtime, sessionID)
+
+    const tail = [{ type: "session.execution.interrupted", data: { sessionID, reason: "user" } }]
+    await runtime.consumeEvents(lifecycle(sessionID, "m1", "work", tail))
+    await waitFor(() => synthetics.length === 1)
+
+    const post = synthetics[0]
+    expect(post.delivery).toBe("queue")
+    expect(post.resume).toBe(false)
+    expect(post.text).toContain(ADVISE_NOTE)
+    expect(post.metadata?.updateID).toBeTruthy()
+  })
+
+  it("advisory post steers and resumes an idle-incomplete concern", async () => {
+    const synthetics: SyntheticRecord[] = []
+    const { c } = adviseCtx(async (input) => { synthetics.push(input) })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_idle_incomplete"
+    await seedPrimary(runtime, sessionID)
+
+    // Status drops to idle without a terminal answer → resume cell.
+    const tail = [{ type: "session.status", data: { sessionID, status: "idle" } }]
+    await runtime.consumeEvents(lifecycle(sessionID, "m1", "work", tail))
+    await waitFor(() => synthetics.length === 1)
+
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(true)
+    expect(post.text).toContain(ADVISE_NOTE)
+    expect(post.metadata?.updateID).toBeTruthy()
+  })
+
+  it("failed advisory post is retried on the next event and commits dedupe only after success", async () => {
+    let attempts = 0
+    let successes = 0
+    const { c, generateCalls } = adviseCtx(async () => {
+      attempts++
+      if (attempts === 1) throw new Error("host post failed")
+      successes++
+    })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_retry"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1"))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 1)
+
+    const rt = internals(runtime, sessionID)
+    expect(attempts).toBe(1)
+    // Emission state is NOT committed by a failed post.
+    expect(rt.emission.seenAdvice.size).toBe(0)
+    expect(rt.emission.recentNotes).toHaveLength(0)
+    expect(checkEmission(rt.emission, "Skeptic", "concern", ADVISE_NOTE)).not.toBeNull()
+
+    // Next step lifecycle event drives the post-only retry (no regeneration).
+    await runtime.consumeEvents(singleEvent({ type: "session.step.started", data: { sessionID, assistantMessageID: "m2" } }))
+    await runtime.consumeEvents(singleEvent({ type: "session.step.ended", data: { sessionID, assistantMessageID: "m2" } }))
+    await waitFor(() => successes === 1 && internals(runtime, sessionID).emission.seenAdvice.size === 1)
+
+    expect(attempts).toBe(2)
+    expect(generateCalls).toHaveLength(1)
+    expect(internals(runtime, sessionID).pendingDelivery).toHaveLength(0)
+    // Committed: re-deciding the same note is rejected.
+    expect(checkEmission(internals(runtime, sessionID).emission, "Skeptic", "concern", ADVISE_NOTE)).toBeNull()
+  })
+
+  it("delivery retries abandon after bounded attempts", async () => {
+    let attempts = 0
+    const { c } = adviseCtx(async () => {
+      attempts++
+      throw new Error("host post failed")
+    })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_bounded"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1"))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 1)
+    expect(attempts).toBe(1)
+
+    const warns: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args.map((a) => String(a)).join(" ")) }
+    try {
+      for (let i = 0; i < 3; i++) {
+        await runtime.consumeEvents(singleEvent({ type: "session.execution.started", data: { sessionID } }))
+        await waitFor(() => attempts >= i + 2)
+      }
+      await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 0)
+    } finally {
+      console.warn = originalWarn
+    }
+
+    // Initial post + 3 bounded retries, then abandonment.
+    expect(attempts).toBe(4)
+    expect(internals(runtime, sessionID).pendingDelivery).toHaveLength(0)
+    const abandonWarn = warns.find((w) => w.includes("Advisory delivery abandoned"))
+    expect(abandonWarn).toBeDefined()
+    expect(abandonWarn!).toContain("after 3 attempts")
+    // Session ids in log lines are truncated to 8 chars.
+    expect(abandonWarn!).toContain(sessionID.slice(0, 8))
+    expect(abandonWarn!).not.toContain(sessionID)
+  })
+
+  it("history rewrite drops pending deliveries", async () => {
+    let attempts = 0
+    const { c } = adviseCtx(async () => {
+      attempts++
+      throw new Error("host post failed")
+    })
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_revert"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1"))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 1)
+    expect(attempts).toBe(1)
+
+    await runtime.consumeEvents(singleEvent({ type: "session.revert.committed", data: { sessionID } }))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 0)
+    const afterRevert = attempts
+
+    // Further events must post nothing: the epoch bump dropped stale state.
+    await runtime.consumeEvents(singleEvent({ type: "session.execution.started", data: { sessionID } }))
+    await SETTLE(30)
+    expect(attempts).toBe(afterRevert)
+    expect(internals(runtime, sessionID).pendingDelivery).toHaveLength(0)
+  })
+
+  it("retry ordering is FIFO", async () => {
+    let allowPosts = false
+    const successes: Array<{ updateID: string }> = []
+    const { c, generateCalls } = adviseCtx(
+      async (input) => {
+        if (!allowPosts) throw new Error("host post failed")
+        successes.push({ updateID: String(input.metadata?.updateID ?? "") })
+      },
+      (call) => `Distinct advisory note ${call + 1}`,
+    )
+    const runtime = new AdvisorRuntime(c, injectOpts())
+    const sessionID = "ses_inject_fifo"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1", "first work"))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 1)
+
+    // Second advisory without exhausting the first entry's bounded attempts:
+    // reasoning + step-end carry the step content, each event costing one
+    // bounded retry attempt of the pending first delivery (3 total allowed).
+    await runtime.consumeEvents(singleEvent({ type: "session.reasoning.ended", data: { sessionID, assistantMessageID: "m2", text: "second pass reasoning" } }))
+    await runtime.consumeEvents(singleEvent({ type: "session.step.ended", data: { sessionID, assistantMessageID: "m2" } }))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 2 && !internals(runtime, sessionID).deliveryRetrying)
+
+    const [firstID, secondID] = internals(runtime, sessionID).pendingDelivery.map((p) => p.updateID)
+    allowPosts = true
+    // One sweep drains the queue in FIFO order (oldest entry first).
+    await runtime.consumeEvents(singleEvent({ type: "session.execution.started", data: { sessionID } }))
+    await waitFor(() => successes.length === 2)
+
+    expect(successes.map((s) => s.updateID)).toEqual([firstID, secondID])
+    // Retries must not regenerate: two reviews total, both before retry.
+    expect(generateCalls).toHaveLength(2)
+  })
+})
+
+describe("advisor model binding", () => {
+  type CreateRecord = {
+    id?: string
+    agent?: string
+    model?: { id: string; providerID: string; variant?: string }
+    location?: { directory: string }
+  }
+
+  interface BindingInternals {
+    pending: unknown[]
+    processing: boolean
+  }
+
+  const SETTLE = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await SETTLE(5)
+    }
+  }
+
+  function bindingCtx() {
+    const createCalls: CreateRecord[] = []
+    const generateCalls: Array<Record<string, unknown>> = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: CreateRecord) => {
+          createCalls.push(input ?? {})
+          return { id: input?.id ?? "ses_new" }
+        },
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    return { c, createCalls, generateCalls }
+  }
+
+  async function* bindingLifecycle(sessionID: string) {
+    yield { type: "session.execution.started", data: { sessionID } }
+    yield { type: "session.step.started", data: { sessionID, assistantMessageID: "m1" } }
+    yield { type: "session.text.ended", data: { sessionID, assistantMessageID: "m1", text: "work" } }
+    yield { type: "session.step.ended", data: { sessionID, assistantMessageID: "m1" } }
+  }
+
+  function internals(runtime: AdvisorRuntime, sessionID: string): BindingInternals {
+    return (runtime as unknown as { primaries: Map<string, BindingInternals> }).primaries.get(sessionID)!
+  }
+
+  it("advisor session is created with the per-advisor model override, not the default", async () => {
+    const { c, createCalls, generateCalls } = bindingCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-default/default-model",
+      advisors: [{ name: "Skeptic", model: "probe-advisor/advisor-model#v1" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_bind_override"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(bindingLifecycle(sessionID))
+    await waitFor(() => createCalls.length === 1 && generateCalls.length === 1)
+
+    expect(createCalls.length).toBe(1)
+    // Exact: must not silently fall back to the default or primary model.
+    expect(createCalls[0].model).toEqual({ id: "advisor-model", providerID: "probe-advisor", variant: "v1" })
+  })
+
+  it("advisor session is created with the default model when no per-advisor override exists", async () => {
+    const { c, createCalls, generateCalls } = bindingCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-default/default-model",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_bind_default"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(bindingLifecycle(sessionID))
+    await waitFor(() => createCalls.length === 1 && generateCalls.length === 1)
+
+    expect(createCalls.length).toBe(1)
+    expect(createCalls[0].model).toEqual({ id: "default-model", providerID: "probe-default", variant: undefined })
+  })
+
+  it("generate input carries no model field (binding is session-level)", async () => {
+    const { c, createCalls, generateCalls } = bindingCtx()
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "probe-default/default-model",
+      advisors: [{ name: "Skeptic", model: "probe-advisor/advisor-model#v1" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_bind_generate_shape"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(bindingLifecycle(sessionID))
+    await waitFor(() => createCalls.length === 1 && generateCalls.length === 1)
+
+    // No generate-time fallback: the session's bound model governs the run.
+    expect(generateCalls).toHaveLength(1)
+    expect(Object.keys(generateCalls[0]).sort()).toEqual(["prompt", "sessionID"])
+    expect(generateCalls[0].model).toBeUndefined()
+  })
+
+  it("followPrimary advisors create no session and never generate", async () => {
+    const { c, createCalls, generateCalls } = bindingCtx()
+    const opts = parseOptions({
+      enabled: true,
+      // A default exists, so a non-followPrimary advisor would bind and run.
+      defaultModel: "probe-default/default-model",
+      advisors: [{ name: "Skeptic", followPrimary: true }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_bind_follow_primary"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(bindingLifecycle(sessionID))
+    // Positive drain marker: the pending update is pushed synchronously and
+    // only a completed drain cycle clears it.
+    await waitFor(() => internals(runtime, sessionID).pending.length === 0 && !internals(runtime, sessionID).processing)
+    await SETTLE(30)
+
+    expect(createCalls).toHaveLength(0)
+    expect(generateCalls).toHaveLength(0)
   })
 })

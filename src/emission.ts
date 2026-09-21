@@ -89,14 +89,29 @@ function checkHazardQuarantine(note: string, evidence?: string): string | null {
 
 // ── Emission check ───────────────────────────────────────────────────────────
 
+/** An accepted-but-uncommitted note: emission state is committed only
+ *  after the advisory post is durably admitted. */
+export interface AcceptedNote {
+  note: EmittedNote
+  dedupeKey: string
+}
+
+/**
+ * Decide whether a note is emittable (pure — writes no dedupe/seen state).
+ * `batchSeen` carries dedupe keys accepted earlier in the same advisory batch
+ * so intra-batch duplicates are rejected before any commit. Emission state
+ * (dedupe map, FIFO order, recent notes) is committed only by `commitEmission`
+ * after the advisory post succeeded.
+ */
 export function checkEmission(
   state: EmissionState,
   advisor: string,
   severity: Severity,
   note: string,
   evidence?: string,
-): EmittedNote | null {
-  // Clear prior quarantine reason on each check
+  batchSeen?: ReadonlySet<string>,
+): AcceptedNote | null {
+  // Clear prior quarantine reason on each check (diagnostic only)
   state.quarantineReason = null
 
   const cleanNote = stripControlChars(redactSecrets(note.trim()))
@@ -113,31 +128,49 @@ export function checkEmission(
   // ── Unicode-aware dedupe (NFKC) with strict severity escalation ─────────
   const key = normalizeForDedupe(`${advisor}:${cleanNote}`)
   const prev = state.seenAdvice.get(key)
-  if (prev !== undefined) {
-    if (severityRank(severity) <= severityRank(prev)) return null
-    // Escalation: move key to the end of the FIFO order (no duplicate slots).
-    const idx = state.seenAdviceOrder.indexOf(key)
-    if (idx >= 0) state.seenAdviceOrder.splice(idx, 1)
-  }
-  state.seenAdvice.set(key, severity)
-  state.seenAdviceOrder.push(key)
-  // Bounded FIFO (4096 default)
-  while (state.seenAdviceOrder.length > state.maxDedupeEntries) {
-    const old = state.seenAdviceOrder.shift()!
-    state.seenAdvice.delete(old)
-  }
+  if (prev !== undefined && severityRank(severity) <= severityRank(prev)) return null
+  // Intra-batch duplicates (uncommitted keys) are rejected outright.
+  if (batchSeen?.has(key)) return null
 
   const cleanEvidence = evidence
     ? stripControlChars(redactSecrets(evidence.trim())).slice(0, 600) || undefined
     : undefined
 
-  // Bounded prior-advice text (32 recent notes)
-  state.recentNotes.push({ advisor, severity, note: cleanNote })
-  while (state.recentNotes.length > MAX_RECENT_NOTES) {
-    state.recentNotes.shift()
+  return {
+    note: { advisor, severity, note: cleanNote, evidence: cleanEvidence },
+    dedupeKey: key,
   }
+}
 
-  return { advisor, severity, note: cleanNote, evidence: cleanEvidence }
+/**
+ * Commit accepted notes into dedupe/seen state. Called ONLY after the
+ * advisory post succeeded. Idempotent per dedupeKey: re-committing a key at an
+ * equal-or-lower severity is a no-op (no duplicate FIFO slot, no duplicate
+ * recent-note entry); a higher severity escalates in place.
+ */
+export function commitEmission(state: EmissionState, accepted: readonly AcceptedNote[]): void {
+  for (const { note, dedupeKey: key } of accepted) {
+    const prev = state.seenAdvice.get(key)
+    if (prev !== undefined && severityRank(note.severity) <= severityRank(prev)) continue
+    if (prev !== undefined) {
+      // Escalation: move key to the end of the FIFO order (no duplicate slots).
+      const idx = state.seenAdviceOrder.indexOf(key)
+      if (idx >= 0) state.seenAdviceOrder.splice(idx, 1)
+    }
+    state.seenAdvice.set(key, note.severity)
+    state.seenAdviceOrder.push(key)
+    // Bounded FIFO (4096 default)
+    while (state.seenAdviceOrder.length > state.maxDedupeEntries) {
+      const old = state.seenAdviceOrder.shift()!
+      state.seenAdvice.delete(old)
+    }
+
+    // Bounded prior-advice text (32 recent notes)
+    state.recentNotes.push({ advisor: note.advisor, severity: note.severity, note: note.note })
+    while (state.recentNotes.length > MAX_RECENT_NOTES) {
+      state.recentNotes.shift()
+    }
+  }
 }
 
 /** Recent accepted notes for one persona (for prior-advice prompt section). */
@@ -209,6 +242,9 @@ export interface DeliveryDecision {
  * Queue semantics: deliver=true, steer=false, resume=false.
  * Steer semantics: deliver=true, steer=true, resume depends on state.
  * Resume semantics: deliver=true, steer=true, resume=true.
+ *
+ * Emission state (dedupe/seen/recent notes) commits only after durable
+ * admission of the corresponding advisory post.
  */
 export function decideDelivery(
   state: EmissionState,

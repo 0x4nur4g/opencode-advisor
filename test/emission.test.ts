@@ -2,20 +2,33 @@ import { describe, it, expect } from "bun:test"
 import {
   createEmissionState,
   checkEmission,
+  commitEmission,
   buildAdvisoryBody,
   buildAdvisoryDescription,
   decideDelivery,
   shouldArmCooldown,
   resetEmissionState,
 } from "../src/emission.js"
-import type { EmittedNote } from "../src/emission.js"
+import type { AcceptedNote, EmissionState, EmittedNote } from "../src/emission.js"
+
+/** Decide → (simulated successful post) → commit. Returns the accepted note or null. */
+function acceptAndCommit(
+  state: EmissionState,
+  advisor: string,
+  severity: "nit" | "concern" | "blocker",
+  note: string,
+): AcceptedNote | null {
+  const accepted = checkEmission(state, advisor, severity, note)
+  if (accepted) commitEmission(state, [accepted])
+  return accepted
+}
 
 describe("checkEmission", () => {
   it("accepts a valid note", () => {
     const state = createEmissionState()
     const result = checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
     expect(result).not.toBeNull()
-    expect(result!.severity).toBe("concern")
+    expect(result!.note.severity).toBe("concern")
   })
 
   it("suppresses noise", () => {
@@ -25,36 +38,36 @@ describe("checkEmission", () => {
 
   it("suppresses exact duplicates at same severity", () => {
     const state = createEmissionState()
-    checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
+    acceptAndCommit(state, "Skeptic", "concern", "Narrow the catch block")
     expect(checkEmission(state, "Skeptic", "concern", "Narrow the catch block")).toBeNull()
   })
 
   it("allows severity escalation", () => {
     const state = createEmissionState()
-    checkEmission(state, "Skeptic", "nit", "Fix the typo")
+    acceptAndCommit(state, "Skeptic", "nit", "Fix the typo")
     const result = checkEmission(state, "Skeptic", "concern", "Fix the typo")
     expect(result).not.toBeNull()
-    expect(result!.severity).toBe("concern")
+    expect(result!.note.severity).toBe("concern")
   })
 
   it("rejects equal severity duplicate", () => {
     const state = createEmissionState()
-    checkEmission(state, "Skeptic", "concern", "Fix the bug")
+    acceptAndCommit(state, "Skeptic", "concern", "Fix the bug")
     expect(checkEmission(state, "Skeptic", "concern", "Fix the bug")).toBeNull()
   })
 
   it("rejects lower severity duplicate", () => {
     const state = createEmissionState()
-    checkEmission(state, "Skeptic", "concern", "Fix the bug")
+    acceptAndCommit(state, "Skeptic", "concern", "Fix the bug")
     expect(checkEmission(state, "Skeptic", "nit", "Fix the bug")).toBeNull()
   })
 
   it("evicts oldest entries at capacity", () => {
     const state = createEmissionState(3)
-    checkEmission(state, "A", "nit", "note1")
-    checkEmission(state, "B", "nit", "note2")
-    checkEmission(state, "C", "nit", "note3")
-    checkEmission(state, "D", "nit", "note4")
+    acceptAndCommit(state, "A", "nit", "note1")
+    acceptAndCommit(state, "B", "nit", "note2")
+    acceptAndCommit(state, "C", "nit", "note3")
+    acceptAndCommit(state, "D", "nit", "note4")
     expect(state.seenAdvice.size).toBe(3)
   })
 })
@@ -210,9 +223,9 @@ describe("shouldArmCooldown", () => {
 describe("checkEmission FIFO escalation", () => {
   it("does not leave duplicate order entries on escalation", () => {
     const state = createEmissionState(3)
-    checkEmission(state, "A", "nit", "same note text")
-    checkEmission(state, "B", "nit", "other one")
-    checkEmission(state, "A", "concern", "same note text")
+    acceptAndCommit(state, "A", "nit", "same note text")
+    acceptAndCommit(state, "B", "nit", "other one")
+    acceptAndCommit(state, "A", "concern", "same note text")
     // Escalation should replace, not double-count A
     expect(state.seenAdviceOrder.filter((k) => k.includes("same")).length).toBe(1)
     expect(state.seenAdvice.size).toBe(2)
@@ -220,17 +233,61 @@ describe("checkEmission FIFO escalation", () => {
 
   it("records recent notes with original text", () => {
     const state = createEmissionState()
-    checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
+    acceptAndCommit(state, "Skeptic", "concern", "Narrow the catch block")
     expect(state.recentNotes).toHaveLength(1)
     expect(state.recentNotes[0].note).toBe("Narrow the catch block")
     expect(state.recentNotes[0].advisor).toBe("Skeptic")
   })
 })
 
+describe("decide/commit contract", () => {
+  it("decide writes no state until commit", () => {
+    const state = createEmissionState()
+    const first = checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
+    expect(first).not.toBeNull()
+    expect(state.seenAdvice.size).toBe(0)
+    expect(state.recentNotes).toHaveLength(0)
+    // Uncommitted: the same note is still accepted on a second decide.
+    const second = checkEmission(state, "Skeptic", "concern", "Narrow the catch block")
+    expect(second).not.toBeNull()
+    commitEmission(state, [second!])
+    expect(state.seenAdvice.size).toBe(1)
+    expect(state.recentNotes).toHaveLength(1)
+    // Committed: re-deciding the same note at equal severity is rejected.
+    expect(checkEmission(state, "Skeptic", "concern", "Narrow the catch block")).toBeNull()
+  })
+
+  it("commit is idempotent per dedupe key", () => {
+    const state = createEmissionState()
+    const accepted = checkEmission(state, "Skeptic", "concern", "Narrow the catch block")!
+    commitEmission(state, [accepted])
+    commitEmission(state, [accepted])
+    expect(state.seenAdvice.size).toBe(1)
+    expect(state.seenAdviceOrder).toHaveLength(1)
+    expect(state.recentNotes).toHaveLength(1)
+  })
+
+  it("batchSeen rejects intra-batch duplicates before any commit", () => {
+    const state = createEmissionState()
+    const accepted = checkEmission(state, "Skeptic", "concern", "Narrow the catch block")!
+    const batchSeen = new Set([accepted.dedupeKey])
+    expect(checkEmission(state, "Skeptic", "concern", "Narrow the catch block", undefined, batchSeen)).toBeNull()
+    expect(state.seenAdvice.size).toBe(0)
+  })
+
+  it("quarantines hazardous notes without committing", () => {
+    const state = createEmissionState()
+    expect(checkEmission(state, "Skeptic", "blocker", "delete the file build.log")).toBeNull()
+    expect(state.quarantineReason).not.toBeNull()
+    expect(state.seenAdvice.size).toBe(0)
+    expect(state.recentNotes).toHaveLength(0)
+  })
+})
+
 describe("resetEmissionState", () => {
   it("clears all state", () => {
     const state = createEmissionState()
-    checkEmission(state, "A", "nit", "note")
+    acceptAndCommit(state, "A", "nit", "note")
     state.cooldownRemaining = 5
     state.terminalAnswer = true
     resetEmissionState(state)

@@ -89,12 +89,16 @@ export interface SessionApiLite {
     text: string
     description?: string
     metadata?: Record<string, unknown>
+    /** Explicit host delivery mode; queue = FIFO promotion, steer = boundary steering. */
+    delivery?: "steer" | "queue"
     resume?: boolean
   }): Promise<unknown>
   interrupt(input: { sessionID: string }): Promise<void>
 }
 
-/** Event subscription surface (host-injected; typed adapter in context.ts). */
+/** Event subscription surface (host-injected; typed adapter in context.ts).
+ *  Session-event payload fields may arrive wrapped under `event.data`; the
+ *  runtime normalizes both that shape and the legacy top-level shape. */
 export interface EventApiLite {
   subscribe(): AsyncIterable<{ type: string; [key: string]: unknown }>
 }
