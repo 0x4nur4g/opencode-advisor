@@ -40,6 +40,8 @@ bun install          # dev dependencies only
 }
 ```
 
+This minimal form activates the built-in Skeptic advisor bound to the configured default model (see Configuration).
+
 The plugin loads from TypeScript source with no build step: the OpenCode
 directory loader resolves the repo-root `index.ts` (a 3-line re-export of
 `src/index.ts`), with `package.json` beside it as the loader requires. The
@@ -68,13 +70,20 @@ Key options (the full option set is defined in `src/options.ts`):
 |---|---|---|
 | `enabled` | `false` | Must be `true` to activate |
 | `defaultModel` | — | `provider/model#variant` |
-| `advisors` | `[]` | Array of persona definitions |
+| `advisors` | built-in `Skeptic` | Array of persona definitions; omitted key → built-in default; explicit array (incl. `[]`) replaces it entirely |
 | `review.mode` | `"async"` | `"async"` or `"sync"` |
 | `review.maxParallel` | `3` | `1..8` |
 | `review.timeoutMs` | `30000` | `1000..120000` |
 | `delivery.immuneTurns` | `3` | `0..20` |
 
 Out-of-range values are rejected with a path-specific error, not silently clamped.
+
+When the `advisors` key is omitted and the plugin is enabled, one built-in
+advisor — **Skeptic** — is registered automatically, bound to `defaultModel`
+and marked `[builtin]` in `advisor-status` output. An explicit `advisors`
+array always replaces the default entirely (it is never merged), and an
+explicit empty array (`[]`) registers no advisors at all — a deliberate
+opt-out.
 
 ## Reviews and Controls
 

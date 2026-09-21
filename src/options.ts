@@ -56,6 +56,7 @@ export interface ParsedAdvisor {
   model?: ParsedModelRef
   followPrimary: boolean
   instructions?: string
+  builtin?: boolean
 }
 
 export interface ParsedOptions {
@@ -244,6 +245,21 @@ function requireBool(val: unknown, path: string): boolean {
     throw new Error(`${path} must be a boolean`)
   }
   return val
+}
+
+/**
+ * Built-in advisor registered when the `advisors` option key is omitted and
+ * the plugin is enabled. An explicit `advisors` array (including an empty
+ * one) always replaces the default entirely — never merged.
+ */
+const BUILTIN_ADVISOR: ParsedAdvisor = {
+  name: "Skeptic",
+  slug: "skeptic",
+  enabled: true,
+  followPrimary: false,
+  builtin: true,
+  instructions:
+    "You are the Skeptic: a rigorous reviewer who trusts nothing unverified. Challenge the primary agent's assumptions, especially unstated ones. Verify concrete claims against the transcript and repository evidence before accepting them. Flag material risks: wrong direction, silent data loss, security exposure, broken contracts, and unhandled failure paths. When a claim depends on missing evidence or a missing test, name exactly what is missing. Prefer silence over speculation; never accept \"should work\" in place of proof.",
 }
 
 // ── Main parse ────────────────────────────────────────────────────────
@@ -435,6 +451,15 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
     }
 
     advisors.push({ name: name.trim(), slug, enabled: aEnabled, model: aModel, followPrimary, instructions })
+  }
+
+  // ── built-in default advisor ─────────────────────────────────────
+  // Omitted `advisors` key + enabled plugin → one built-in advisor so the
+  // plugin is useful without user-defined personas. An explicit `advisors`
+  // array (including an empty one) replaces the default entirely — never
+  // merged. Explicit `[]` stays a deliberate no-op.
+  if (enabled && options.advisors === undefined) {
+    advisors.push({ ...BUILTIN_ADVISOR })
   }
 
   return {

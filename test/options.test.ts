@@ -94,6 +94,39 @@ describe("parseOptions", () => {
     const opts = parseOptions({ enabled: true, advisors: [] })
     expect(opts.advisors).toEqual([])
   })
+
+  it("registers the built-in Skeptic when advisors is omitted and enabled", () => {
+    const opts = parseOptions({ enabled: true, defaultModel: "anthropic/claude-sonnet-4-5#medium" })
+    expect(opts.advisors).toHaveLength(1)
+    const a = opts.advisors[0]
+    expect(a.name).toBe("Skeptic")
+    expect(a.slug).toBe("skeptic")
+    expect(a.builtin).toBe(true)
+    expect(a.enabled).toBe(true)
+    expect(a.model).toBeUndefined()
+    expect(typeof a.instructions).toBe("string")
+    expect((a.instructions ?? "").length).toBeGreaterThan(0)
+  })
+
+  it("does not register the built-in advisor when the plugin is disabled", () => {
+    const opts = parseOptions({ enabled: false })
+    expect(opts.advisors).toEqual([])
+  })
+
+  it("explicit advisors replace the built-in default entirely", () => {
+    const opts = parseOptions({
+      enabled: true,
+      advisors: [{ name: "Mirror", instructions: "Reflect the work" }],
+    })
+    expect(opts.advisors).toHaveLength(1)
+    expect(opts.advisors[0].name).toBe("Mirror")
+    expect(opts.advisors[0].builtin).toBeUndefined()
+  })
+
+  it("explicit empty advisors array opts out of the built-in default", () => {
+    const opts = parseOptions({ enabled: true, advisors: [] })
+    expect(opts.advisors).toEqual([])
+  })
 })
 
 describe("parseModelRef", () => {

@@ -1106,6 +1106,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
           name: a.name,
           slug: a.slug,
           enabled: a.enabled,
+          builtin: a.builtin === true,
           model: a.model
             ? `${a.model.providerID}/${a.model.modelID}${a.model.variant ? "#" + a.model.variant : ""}`
             : this.options.defaultModel
@@ -1128,6 +1129,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         name: a.name,
         slug: a.slug,
         enabled: a.enabled,
+        builtin: a.builtin === true,
         health: this.advisorHealth.get(a.slug)?.state ?? "disabled",
         metrics: this.getAdvisorMetricsSummary(a.slug),
       })),

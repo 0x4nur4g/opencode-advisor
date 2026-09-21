@@ -15,6 +15,7 @@ OpenCode server process and handles all advisor review logic.
 |---|---|---|
 | Plugin definition | implemented literal `{ id, setup }` default export | V2 entrypoint; no `Plugin.define` at runtime |
 | Hidden deny-all advisor agents | implemented `ctx.agent.transform` | One per persona, `hidden: true`, `permissions: deny-all` |
+| Built-in default advisor | implemented omitted `advisors` + `enabled: true` | One built-in "Skeptic" persona bound to `defaultModel`, marked `[builtin]` in `advisor-status`; explicit `advisors` array replaces the default entirely; explicit `[]` registers none |
 | Deterministic generation sessions | implemented sha256-based IDs | One per project+persona, root sessions (no parentID) |
 | Transient text generation | implemented `ctx.session.generate` | Reviewer inference path |
 | Event-driven step review | implemented `ctx.event.subscribe` | Volatile event stream with reconnect |
@@ -147,4 +148,4 @@ generation.
 
 - **Plugin version:** 0.1.0
 - **Target types:** hand-written ambient `src/types.ts` (zero runtime dependencies; `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). Plugin loading live-verified on opencode v2.0.5 (serve probe, 2026-09-17); agent/context-hook host surfaces not live-verified on every build.
-- **Last updated:** 2026-09-18
+- **Last updated:** 2026-09-21

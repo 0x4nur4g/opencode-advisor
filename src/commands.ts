@@ -25,6 +25,7 @@ interface StatusView {
   advisors?: Array<{
     name?: string
     slug?: string
+    builtin?: boolean
     model?: string
     health?: string
     metrics?: { requests?: number; acceptedNotes?: number; suppressedNotes?: number }
@@ -50,8 +51,9 @@ function formatStatus(sessionID: string, view: StatusView): string {
       const requests = a.metrics?.requests ?? 0
       const accepted = a.metrics?.acceptedNotes ?? 0
       const suppressed = a.metrics?.suppressedNotes ?? 0
+      const builtinTag = a.builtin === true ? " [builtin]" : ""
       lines.push(
-        `  ${a.name ?? "unknown"} (${a.slug ?? "unknown"}): model ${a.model ?? "no_model"}, ` +
+        `  ${a.name ?? "unknown"} (${a.slug ?? "unknown"})${builtinTag}: model ${a.model ?? "no_model"}, ` +
           `health ${a.health ?? "unknown"}, metrics requests/accepted/suppressed ${requests}/${accepted}/${suppressed}`,
       )
     }

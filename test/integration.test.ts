@@ -840,6 +840,33 @@ describe("registration teardown", () => {
     expect(disposed).toBe(true)
   })
 
+  it("registerAdvisorAgents resolves the built-in Skeptic when advisors is omitted", async () => {
+    const c = mockCtx({ catalog: mockCatalog() } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+    })
+    const reg = await registerAdvisorAgents(c, opts)
+    expect(reg.resolved).toHaveLength(1)
+    expect(reg.resolved[0].advisor.slug).toBe("skeptic")
+    expect(reg.resolved[0].advisor.builtin).toBe(true)
+    expect(reg.resolved[0].source).toBe("advisor-default")
+    await reg.dispose()
+  })
+
+  it("registerAdvisorAgents registers only explicit advisors, never the built-in default", async () => {
+    const c = mockCtx({ catalog: mockCatalog() } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Mirror", instructions: "Reflect the work" }],
+    })
+    const reg = await registerAdvisorAgents(c, opts)
+    expect(reg.resolved.map((r) => r.advisor.slug)).toEqual(["mirror"])
+    expect(reg.resolved.every((r) => r.advisor.builtin !== true)).toBe(true)
+    await reg.dispose()
+  })
+
   it("every registration disposer runs when plugin teardown is invoked", async () => {
     const { default: pluginWrapped } = await import("../src/index.js")
     const plugin = pluginWrapped as unknown as { setup: (ctx: unknown) => Promise<(() => Promise<void>) | void> }
@@ -1404,6 +1431,26 @@ describe("administrative commands (status/reset)", () => {
     // Reading status never drains the queue.
     const status = runtime.getStatus(sessionID) as Record<string, unknown>
     expect(status.pending).toBe(1)
+  })
+
+  it("status command marks the built-in advisor when advisors is omitted", async () => {
+    const { registered, transform } = captureCommands()
+    const { c, generateCalls, createCalls, synthetics } = adminCtx(transform)
+    const opts = parseOptions({ enabled: true, defaultModel: "anthropic/claude-sonnet-4-5#medium" })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_admin_builtin"
+    await seedPrimary(runtime, sessionID)
+    await registerAdvisorCommands(c, runtime)
+
+    await registered["advisor-status"].execute({ sessionID })
+
+    expect(generateCalls).toHaveLength(0)
+    expect(createCalls).toHaveLength(0)
+    expect(synthetics).toHaveLength(1)
+    const text = synthetics[0].text
+    expect(text).toContain("Skeptic (skeptic) [builtin]")
+    const status = runtime.getStatus(sessionID) as { advisors: Array<{ builtin?: boolean }> }
+    expect(status.advisors[0].builtin).toBe(true)
   })
 
   it("reset command mutates state directly and confirms deterministically", async () => {
