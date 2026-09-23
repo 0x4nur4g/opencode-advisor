@@ -221,6 +221,12 @@ Check, in order:
 
 ---
 
+## Runtime compatibility
+
+Live-acceptance + v2.0.15 event-drift note: see [docs/LIVE-ACCEPTANCE-20260924.md](./docs/LIVE-ACCEPTANCE-20260924.md) — on v2.0.15 `session.tool.called` carries the call id under `id` with no `name`, so the `[Tool: …] Input:` rendering path is unreachable live; tool-input redaction is covered by the test suite.
+
+---
+
 ## File locations reference
 
 | What | Path |
