@@ -2529,6 +2529,66 @@ describe("passive injection end-to-end", () => {
     // Retries must not regenerate: two reviews total, both before retry.
     expect(generateCalls).toHaveLength(2)
   })
+
+  it("mixed-severity batch bundles both advisors' notes and routes by the strongest severity", async () => {
+    const synthetics: SyntheticRecord[] = []
+    const generateCalls: Array<{ sessionID: string; prompt: string }> = []
+    const NIT_NOTE = "Trivial naming inconsistency in the catch block"
+    const BLOCKER_NOTE = "The retry loop can commit partial state on abort"
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          const isVerifier = input.prompt.includes("verifier-marker")
+          return {
+            text: JSON.stringify(
+              isVerifier
+                ? { action: "advise", severity: "blocker", note: BLOCKER_NOTE }
+                : { action: "advise", severity: "nit", note: NIT_NOTE },
+            ),
+          }
+        },
+        synthetic: async (input: SyntheticRecord) => { synthetics.push(input) },
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [
+        { name: "Skeptic", instructions: "Challenge assumptions and cleanup risk. skeptic-marker" },
+        { name: "Verifier", instructions: "Verify every claim against the transcript. verifier-marker" },
+      ],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_inject_mixed_severity"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(lifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    // Both advisors reviewed the same batch, each on its own session.
+    expect(generateCalls).toHaveLength(2)
+    expect(new Set(generateCalls.map((g) => g.sessionID)).size).toBe(2)
+
+    const post = synthetics[0]
+    // Strongest severity from EITHER advisor controls delivery:
+    // running + blocker → steer (a nit winner would produce "queue").
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+    expect(post.metadata?.severity).toBe("blocker")
+    expect(JSON.stringify(post.metadata?.advisors)).toContain("Skeptic")
+    expect(JSON.stringify(post.metadata?.advisors)).toContain("Verifier")
+    // All accepted notes remain in the bundled advisory body.
+    expect(post.text).toContain(NIT_NOTE)
+    expect(post.text).toContain(BLOCKER_NOTE)
+    expect(post.metadata?.updateID).toBeTruthy()
+  })
 })
 
 describe("advisor model binding", () => {
