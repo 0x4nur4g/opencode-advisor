@@ -153,8 +153,9 @@ The root `index.ts` re-exports all three from `src/index.ts`.
 ### Advisor tool capabilities
 
 Every advisor gets the read-only investigation tools `read`, `glob`, and
-`grep` so it can verify the primary agent's claims against the real
-repository. `bash`, `edit`, `write`, and all mutating tools stay denied.
+`grep` as agent capabilities. `bash`, `edit`, `write`, and all mutating tools
+stay denied. Passive reviews do not invoke tools; a tool-capable review loop
+remains deferred.
 
 Network tools are opt-in per advisor:
 
@@ -168,6 +169,11 @@ steer it to exfiltrate file secrets via fetch URLs or search queries
 (transcript redaction does not cover tool arguments). Opt in only if you
 accept that risk. Networked advisors get a policy addendum restricting
 what they may place into queries and URLs.
+
+The passive review path is tool-free. It uses `ctx.session.generate()` with an
+explicit no-tools instruction because advisor agents may still advertise read
+tools. Read-only permissions remain registered for advisor agents, but passive
+reviews do not invoke them.
 
 ## Privacy
 

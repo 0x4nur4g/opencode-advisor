@@ -14,6 +14,10 @@ export type ReviewOutcome =
   | { kind: "context_overflow" }
   | { kind: "permanent"; error: string }
 
+// `ctx.session.generate()` is the verified one-shot review path. Keep it
+// explicitly tool-free because advisor agents may still advertise read tools.
+const NO_TOOLS_REVIEW_SUFFIX = "\n\nThis is a single-response review. Do not call tools; use only the supplied transcript."
+
 // ── Bounded balanced first-top-level-object extractor ────────────────────────
 
 /**
@@ -233,7 +237,7 @@ export async function runReviewStructured(
       }
 
       const result = await Promise.race([
-        ctx.session.generate({ sessionID, prompt }),
+        ctx.session.generate({ sessionID, prompt: `${prompt}${NO_TOOLS_REVIEW_SUFFIX}` }),
         new Promise<never>((_, reject) => {
           controller.signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true })
         }),

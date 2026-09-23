@@ -1,7 +1,8 @@
 import { describe, it, expect } from "bun:test"
-import { parseResponse } from "../src/review.js"
+import { parseResponse, runReview } from "../src/review.js"
 import { parseOptions } from "../src/options.js"
 import { buildReviewerPrompt } from "../src/prompt.js"
+import type { RuntimePluginContext } from "../src/context.js"
 
 describe("parseResponse", () => {
   it("parses silence", () => {
@@ -51,6 +52,31 @@ describe("parseResponse", () => {
   it("handles empty text", () => {
     expect(parseResponse("")).toBeNull()
     expect(parseResponse("   ")).toBeNull()
+  })
+})
+
+describe("runReview generation path", () => {
+  it("makes the legacy session fallback explicitly tool-free", async () => {
+    const options = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const advisor = options.advisors[0]
+    let prompt = ""
+    const context = {
+      session: {
+        generate: async (input: { prompt: string }) => {
+          prompt = input.prompt
+          return { text: '{"action":"silence"}' }
+        },
+      },
+    } as unknown as RuntimePluginContext
+
+    const result = await runReview(context, options, advisor, "ses_x", "review prompt", 30000)
+
+    expect(result).toEqual({ action: "silence" })
+    expect(prompt).toContain("Do not call tools")
   })
 })
 

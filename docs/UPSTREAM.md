@@ -120,7 +120,8 @@ synchronously, then post a bounded, deterministic notification via
 sessions, and never post instruction text. Reviews themselves stay fully
 passive: session hooks observe context, updates drain at thresholds, and
 advisory notes arrive as synthetic messages. The commands are administrative
-controls, not a review trigger, and no model-callable advisor tools exist.
+controls, not a review trigger. Passive reviews use tool-free
+`ctx.session.generate` with an explicit no-tools instruction.
 
 **Superseded proposal (2026-07-24 era):** earlier planning assumed command
 transforms were static prompt templates, that a slash command could not return
@@ -134,7 +135,7 @@ synthetic messages instead.
 
 **Impact on advisor plugin (shipped):**
 - Status and reset answer instantly from in-memory state, with no model cost
-- The command surface is the only control path; no tools are registered
+- The command surface is the only control path; passive reviews do not invoke tools
 - Proposed `commands.update`, return-content, and `command.hook("execute")`
   surfaces are not needed and are not part of the plan
 

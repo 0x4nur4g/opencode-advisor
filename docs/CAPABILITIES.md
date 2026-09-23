@@ -14,10 +14,10 @@ OpenCode server process and handles all advisor review logic.
 | Capability | Status | Notes |
 |---|---|---|
 | Plugin definition | implemented literal `{ id, setup }` default export | V2 entrypoint; no `Plugin.define` at runtime |
-| Hidden advisor agents with read-only tool allowlist | implemented `ctx.agent.transform` | One per persona, `hidden: true`, deny-all first + `read`/`glob`/`grep` allows; `websearch`/`webfetch` only with per-advisor `network: true`; mutating tools never allowed |
+| Hidden advisor agents with read-only tool allowlist | implemented `ctx.agent.transform` | One per persona, `hidden: true`, deny-all first + `read`/`glob`/`grep` allows; `websearch`/`webfetch` only with per-advisor `network: true`; mutating tools never allowed. Passive reviews remain tool-free (see Phase 5) |
 | Built-in default advisor | implemented omitted `advisors` + `enabled: true` | One built-in "Skeptic" persona bound to `defaultModel`, marked `[builtin]` in `advisor-status`; explicit `advisors` array replaces the default entirely; explicit `[]` registers none |
 | Deterministic generation sessions | implemented sha256-based IDs | One per project+persona, root sessions (no parentID) |
-| Transient text generation | implemented `ctx.session.generate` | Reviewer inference path |
+| Transient text generation | implemented `ctx.session.generate` | Reviewer inference path; prompt includes an explicit no-tools instruction |
 | Event-driven step review | implemented `ctx.event.subscribe` | Volatile event stream with reconnect |
 | Context hook resync | implemented `ctx.session.hook("context")` | Fingerprint-based cursor, transcript isolation |
 | Durable synthetic advice | implemented `ctx.session.synthetic` | XML body + description + metadata |
@@ -84,9 +84,9 @@ only in context, and cleanly removable. This is the #1 upstream request.
 
 ## Phase 5: Read-Only Investigation Tools - Implemented (Gated)
 
-Advisors now receive **read-only investigation tools** (`read`, `glob`,
-`grep`) so they can verify the primary agent's claims against the real
-repository instead of trusting transcript text. Network tools
+Advisors receive **read-only investigation tools** (`read`, `glob`,
+`grep`) as agent capabilities. The passive review path does not invoke them;
+a tool-capable review loop remains deferred. Network tools
 (`websearch`, `webfetch`) are **opt-in per advisor** via `network: true`
 (default `false`).
 
@@ -101,6 +101,10 @@ repository instead of trusting transcript text. Network tools
 Permission rules are deny-all first, then explicit allows (host matching
 is last-match-wins, so unmatched tools are dropped from the model's tool
 list entirely, not merely denied).
+
+The passive review path does not invoke these tools. It uses
+`ctx.session.generate()` with an explicit no-tools instruction. Read-only
+permissions are reserved for a future tool-capable review loop.
 
 ### Why network tools are opt-in
 
