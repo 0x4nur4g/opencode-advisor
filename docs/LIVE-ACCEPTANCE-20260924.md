@@ -37,17 +37,49 @@ Redaction site, as captured (fake content):
 [Assistant] … Command: curl -s -u &quot;fakeuser:[REDACTED]&quot; -H &quot;Authorization: Basic [REDACTED]&quot; http://127.0.0.1:1/api/health …
 ```
 
-## Limitation: tool-input path (v2.0.15 event drift)
+## Tool-input path (v2.0.15 event drift) — RESOLVED by `10b0abb`
 
-> Live acceptance verified pre-dispatch redaction for credentials in
-> assistant/transcript text on v2.0.15. The `[Tool: …] Input:` rendering path is
-> unreachable on this runtime build due to host event-payload drift:
-> `session.tool.called` carries the call id under `id` with no `name` field
-> (observed `{"sessionID","assistantMessageID","id":"call_stub_1","input":{…},"executed":false}`),
-> while this plugin reads `payload.callID`/`payload.name` — so tool entries never
-> populate and tool-only steps produce no review. Tool-input redaction is therefore
-> covered by the plugin's own test suite (whole-path dispatch test), not by live
-> runtime verification. Host event-drift follow-up tracked separately.
+> The pre-fix limitation was real: `session.tool.called` carries the call id under
+> `id` with no `name` field (observed
+> `{"sessionID","assistantMessageID","id":"call_stub_1","input":{…},"executed":false}`),
+> while the then-shipped plugin read `payload.callID`/`payload.name` — tool entries
+> never populated and tool-only steps produced no review. Fix commit `10b0abb`
+> decodes the v2.0.15 shapes (`session.tool.input.started` carries `name`;
+> `called`/`success`/`failed` key by `id ?? callID`) and excludes tool input/output
+> values from reviewer transcripts entirely (fail-closed). See the re-acceptance
+> below.
+
+## Post-fix re-acceptance: tool-event decode + fail-closed value exclusion
+
+**TL;DR** — Plugin commit `10b0abb` verified live on **opencode v2.0.15**
+(2026-09-24): a tool-only step now delivers a reviewer request whose transcript
+carries `[Tool: shell (OK)]` identity plus the exclusion placeholder, and no tool
+input/output value reaches any reviewer request body.
+
+- Harness: `/tmp/opencode/adv-toolfix-20260924-035732` — isolated XDG +
+  `OPENCODE_CONFIG`, loopback stub `127.0.0.1:44311`, isolated `opencode2 serve`
+  on `44312`, fake values only. Ports verified free after the run; the shared
+  service was never touched.
+- Session T step 1 was tool-only (0 `session.text.ended` events;
+  `session.step.ended` finish `tool-calls`). `session.tool.called` data keys
+  observed `["sessionID","assistantMessageID","id","input","executed"]` (no
+  `callID`, no `name`); `session.tool.input.started` carries `id` + `name`.
+- Reviewer requests: total **3** (pre-fix 2) — tool-only step **1** (seq 5,
+  t=2026-09-23T23:16:22.829Z, before hold-done 23:16:28.803Z), T control step 1,
+  C control step 1; hold-window probes 1 at 2000 ms / 1 at 4000 ms (pre-fix 0/0);
+  serve-side reviewer generations **3**; `plugin_active: true`.
+- Tool-only reviewer request contains `[Tool: shell` and
+  `[excluded from review: tool arguments are not redacted end-to-end]`, and is
+  free of the fake input marker `FAKE-INPUT-MKR-h1`, the fake output marker
+  `probe-marker` (emitted via `session.tool.success` content), the tool call id
+  `call_stub_1`, `fakeuser`, and `fakepass` — verified per body over parsed JSON
+  for all 3 bodies. Probe password absent from bodies.
+- Cost note: every completed tool-only step now queues one reviewer generation
+  per enabled advisor (pre-fix such steps were invisible and skipped). There is
+  no host-side token/cost attribution (`ctx.session.generate` returns `{text}`
+  only), so the added recurring cost is bounded only by the plugin's own
+  coalescing (`review.maxInputChars`, default 30000) and concurrency
+  (`review.maxParallel`, default 3) — not by a per-session call ceiling.
 
 ## Evidence (fake-only, scratch)
 
@@ -56,4 +88,6 @@ Redaction site, as captured (fake content):
 `evidence/plugin-activation.json`, `evidence/events*.jsonl`. Scratch is ephemeral;
 this doc is the durable record.
 
-**Version tag:** opencode v2.0.15, 2026-09-24; plugin commit `1df1770`.
+**Version tag:** opencode v2.0.15, 2026-09-24; plugin commits `1df1770` (Basic
+redaction acceptance) and `10b0abb` (tool-event decode + fail-closed exclusion
+re-acceptance).

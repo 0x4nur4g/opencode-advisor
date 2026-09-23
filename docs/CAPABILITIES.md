@@ -24,7 +24,7 @@ OpenCode server process and handles all advisor review logic.
 | Severity-aware delivery | implemented explicit `delivery`/`resume` fields + post-only failure retry | nit/concern/blocker matrix with cooldown; advisory posts never rely on the host delivery default; a failed post is attempted once at emission plus at most 3 bounded retries on later session events (4 total post attempts) before abandonment — post-only, no regeneration — and dedupe commits only after successful admission |
 | Noise/dedupe suppression | implemented NFKC, FIFO, strict escalation | Code-enforced, not prompt-dependent |
 | Hazard quarantine | implemented provenance-aware blocklist | Output-only directives without matching evidence |
-| Secret redaction | implemented regex-based | PATs, API keys, JWTs, env vars, URL userinfo, Basic credentials (curl `-u`/`--user` argv, `Authorization: Basic` headers); known credential shapes only (Basic header values below 8 characters are not redacted), not arbitrary tool arguments |
+| Tool-value exclusion + secret redaction | implemented fail-closed | Tool arguments and tool results/outputs are excluded from reviewer transcripts entirely (fail-closed — not redacted end-to-end); the remaining narration/reasoning gets regex redaction for PATs, API keys, JWTs, env vars, URL userinfo, and Basic credentials (curl `-u`/`--user` argv, `Authorization: Basic` headers); known credential shapes only (Basic header values below 8 characters are not redacted) |
 | WATCHDOG.md discovery | implemented broad-to-specific | ~/.config/opencode/, project root -> session dir |
 | Multi-advisor fan-out | implemented parallel with semaphore | Configurable maxParallel |
 | Failure/backpressure | implemented retry, drop, halt | 3-attempt retry, 3-cycle halt |

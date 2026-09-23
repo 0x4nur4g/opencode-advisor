@@ -223,7 +223,7 @@ Check, in order:
 
 ## Runtime compatibility
 
-Live-acceptance + v2.0.15 event-drift note: see [docs/LIVE-ACCEPTANCE-20260924.md](./docs/LIVE-ACCEPTANCE-20260924.md) — on v2.0.15 `session.tool.called` carries the call id under `id` with no `name`, so the `[Tool: …] Input:` rendering path is unreachable live; tool-input redaction is covered by the test suite.
+Live-acceptance + v2.0.15 event note: see [docs/LIVE-ACCEPTANCE-20260924.md](./docs/LIVE-ACCEPTANCE-20260924.md) — on v2.0.15 `session.tool.called` carries the call id under `id` with no `name`; fixed in `10b0abb` (decode `session.tool.input.started` for the name; key `called`/`success`/`failed` by `id`). Tool-only steps now deliver reviews, and the reviewer transcript carries tool identity + outcome only — tool arguments/results are excluded fail-closed and never rendered.
 
 ---
 
