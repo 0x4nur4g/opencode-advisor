@@ -16,14 +16,31 @@ function makeBuffer(text: string[] = [], reasoning: string[] = [], tools: Map<st
 }
 
 describe("renderTranscript", () => {
-  it("renders text and tools", () => {
+  it("renders text and tool identity/outcome — never tool values (fail-closed)", () => {
     const tools = new Map([["call1", { name: "read", input: '{"path":"foo.ts"}', result: "file contents" }]])
     const buf = makeBuffer(["Hello world"], [], tools)
     const result = renderTranscript(buf, 30000, "build", { id: "claude", providerID: "anthropic" })
     expect(result).toContain("[Assistant] Hello world")
     expect(result).toContain("[Tool: read (OK)]")
+    // Fail-closed: tool argument/result VALUES never render into the transcript.
+    expect(result).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    expect(result).toContain("  Result: [excluded from review: tool output is not redacted end-to-end]")
+    expect(result).not.toContain("foo.ts")
+    expect(result).not.toContain("file contents")
     expect(result).toContain("Agent: build")
     expect(result).toContain("Model: anthropic/claude")
+  })
+
+  it("renders only the input exclusion marker when no result is present (live path shape)", () => {
+    // The live path never stores tool results (outcome only), so its entries
+    // carry input but no result — the Result marker must not be conjured.
+    const tools = new Map([["call1", { name: "shell", input: '{"command":"curl -s http://127.0.0.1:1/x"}' }]])
+    const buf = makeBuffer([], [], tools)
+    const result = renderTranscript(buf, 30000, "a", { id: "m", providerID: "p" })
+    expect(result).toContain("[Tool: shell (OK)]")
+    expect(result).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    expect(result).not.toContain("Result:")
+    expect(result).not.toContain("127.0.0.1")
   })
 
   it("includes reasoning", () => {
@@ -178,6 +195,7 @@ describe("redactSecrets — extended formats (A4)", () => {
     ["clock times with colons", "schedule 10:30 then 14:45 standup"],
     ["host:port URL without userinfo", "connect to http://127.0.0.1:8080/api"],
     ["degenerate Basic value under floor", 'Authorization: Basic YTpi'],
+    ["bare username in prose (no credential shape)", "checked endpoint status for user fakeuser"],
   ]
 
   it.each(FALSE_POSITIVE)("leaves %s unchanged", (_label, input) => {

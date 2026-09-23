@@ -206,12 +206,13 @@ export function renderTranscript(
   }
 
   for (const [, tool] of buffer.tools) {
-    const inputStr = tool.input ? boundText(tool.input, 2000) : ""
-    const resultStr = tool.result ? boundText(tool.result, 4000) : ""
     const status = tool.failed ? "FAILED" : "OK"
     parts.push(`[Tool: ${tool.name} (${status})]`)
-    if (inputStr) parts.push(`  Input: ${inputStr}`)
-    if (resultStr) parts.push(`  Result: ${resultStr}`)
+    // Fail-closed: tool argument/result values are never rendered into the
+    // reviewer transcript (they are not redacted end-to-end); only identity
+    // and outcome travel. The buffer may hold raw values in local memory.
+    if (tool.input) parts.push("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    if (tool.result) parts.push("  Result: [excluded from review: tool output is not redacted end-to-end]")
   }
 
   const result = parts.join("\n")

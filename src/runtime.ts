@@ -390,19 +390,28 @@ export class AdvisorRuntime {
         if (assistantMessageID) this.onReasoningEnded(rt, assistantMessageID, text)
         break
       }
+      case "session.tool.input.started": {
+        const assistantMessageID = payload.assistantMessageID as string
+        // v2.0.15 keys tool events by `id`; `callID` is kept only as a
+        // fallback expression for builds that use the older field name.
+        const toolID = (payload.id ?? payload.callID) as string
+        const name = payload.name as string
+        if (assistantMessageID && toolID) this.onToolInputStarted(rt, assistantMessageID, toolID, name)
+        break
+      }
       case "session.tool.called": {
         const assistantMessageID = payload.assistantMessageID as string
-        const callID = payload.callID as string
+        const toolID = (payload.id ?? payload.callID) as string
         const name = payload.name as string
         const input = payload.input as Record<string, unknown>
-        if (assistantMessageID && callID) this.onToolCalled(rt, assistantMessageID, callID, name, input)
+        if (assistantMessageID && toolID) this.onToolCalled(rt, assistantMessageID, toolID, name, input)
         break
       }
       case "session.tool.success":
       case "session.tool.failed": {
         const assistantMessageID = payload.assistantMessageID as string
-        const callID = payload.callID as string
-        if (assistantMessageID && callID) this.onToolResult(rt, assistantMessageID, callID, type === "session.tool.failed", payload)
+        const toolID = (payload.id ?? payload.callID) as string
+        if (assistantMessageID && toolID) this.onToolResult(rt, assistantMessageID, toolID, type === "session.tool.failed")
         break
       }
       case "session.compaction.ended":
@@ -561,31 +570,51 @@ export class AdvisorRuntime {
     buffer.reasoning.push(text)
   }
 
-  private onToolCalled(rt: PrimaryRuntime, assistantMessageID: string, callID: string, name: string, input: Record<string, unknown>): void {
+  /** v2.0.15 sends the tool name only on `session.tool.input.started`; the
+   *  entry is upserted by tool id so `called`/`success`/`failed` merge onto it. */
+  private onToolInputStarted(rt: PrimaryRuntime, assistantMessageID: string, toolID: string, name: string): void {
     let buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) {
       buffer = { assistantMessageID, text: [], reasoning: [], tools: new Map(), state: "in-progress" }
       rt.stepBuffers.set(assistantMessageID, buffer)
     }
-    buffer.tools.set(callID, { name, input: JSON.stringify(input).slice(0, 2000) })
+    const existing = buffer.tools.get(toolID)
+    if (existing) {
+      if (typeof name === "string" && name.length > 0) existing.name = name
+    } else {
+      buffer.tools.set(toolID, { name: typeof name === "string" && name.length > 0 ? name : "unknown" })
+    }
   }
 
-  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, callID: string, failed: boolean, payload: Record<string, unknown>): void {
+  private onToolCalled(rt: PrimaryRuntime, assistantMessageID: string, toolID: string, name: string, input: Record<string, unknown>): void {
+    let buffer = rt.stepBuffers.get(assistantMessageID)
+    if (!buffer) {
+      buffer = { assistantMessageID, text: [], reasoning: [], tools: new Map(), state: "in-progress" }
+      rt.stepBuffers.set(assistantMessageID, buffer)
+    }
+    const existing = buffer.tools.get(toolID)
+    // Name precedence: input.started (already on the entry) > a name on
+    // `called` (build-dependent) > honest "unknown". The id→name mapping is
+    // per-step and dies with the buffer (step end / history rewrite / reset).
+    const resolved = existing?.name ?? (typeof name === "string" && name.length > 0 ? name : "unknown")
+    buffer.tools.set(toolID, {
+      name: resolved,
+      // Defensive: a build that omits `input` on `called` must not crash the
+      // event loop (JSON.stringify(undefined) is not a string). Values stay
+      // local to the buffer and are never rendered into reviewer transcripts.
+      input: input == null ? undefined : JSON.stringify(input).slice(0, 2000),
+      failed: existing?.failed,
+    })
+  }
+
+  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, toolID: string, failed: boolean): void {
     const buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) return
-    const tool = buffer.tools.get(callID)
+    const tool = buffer.tools.get(toolID)
     if (!tool) return
+    // Outcome only. Result content is excluded from reviewer transcripts
+    // (fail-closed) and is never stored, so no rendering path can leak it.
     tool.failed = failed
-    if (failed) {
-      const error = payload.error as Record<string, unknown> | undefined
-      tool.result = error ? JSON.stringify(error).slice(0, 2000) : "Error"
-    } else {
-      const content = payload.content as unknown[] | undefined
-      if (content && content.length > 0) {
-        const first = content[0] as Record<string, unknown>
-        tool.result = (typeof first.text === "string" ? first.text : JSON.stringify(first)).slice(0, 4000)
-      }
-    }
   }
 
   private onHistoryRewrite(rt: PrimaryRuntime): void {

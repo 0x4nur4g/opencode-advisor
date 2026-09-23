@@ -1786,7 +1786,7 @@ describe("dispatch-path secret redaction", () => {
     expect(generateCalls[0].prompt).not.toContain(RAW_GUIDE_KEY)
   })
 
-  it("tool-call transcript path redacts Basic argv and Authorization header before dispatch", async () => {
+  it("tool-call transcript path excludes tool-input values (fail-closed) before dispatch", async () => {
     const generateCalls: { sessionID: string; prompt: string }[] = []
     const c = mockCtx({
       session: {
@@ -1836,7 +1836,9 @@ describe("dispatch-path secret redaction", () => {
           command: `curl -s -u "fakeuser:fakepass" -H "Authorization: Basic ${B64_BASIC}" http://127.0.0.1:1/api/health`,
         },
       }
-      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: "checked endpoint status for user fakeuser" }
+      // Deliberately credential-free narration: the argv above reaches the
+      // prompt by no path, so the bare-username absence check stays meaningful.
+      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: "checked endpoint status for the diagnostic" }
       yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
     }
     await runtime.consumeEvents(stream())
@@ -1844,13 +1846,162 @@ describe("dispatch-path secret redaction", () => {
 
     expect(generateCalls.length).toBeGreaterThanOrEqual(1)
     const prompt = generateCalls[0].prompt
-    expect(prompt).toContain("[Tool: bash")
+    expect(prompt).toContain("[Tool: bash (OK)]")
+    expect(prompt).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    // Live path stores outcome only — the Result marker must not be conjured.
+    expect(prompt).not.toContain("Result:")
+    // Fail-closed: no tool-input value (argv, credential, or header) travels.
+    expect(prompt).not.toContain("fakeuser")
+    expect(prompt).not.toContain("fakepass")
+    expect(prompt).not.toContain(B64_BASIC)
+    expect(prompt).not.toContain("curl -s")
+    // Benign review context survives.
+    expect(prompt).toContain("endpoint status")
+  })
+
+  it("dispatched reviewer prompt redacts Basic credentials in rendered assistant text", async () => {
+    const generateCalls: { sessionID: string; prompt: string }[] = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_redact_text_basic"
+
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+
+    // Fake values only — the fabricated username/password pair and its
+    // fabricated base64 encoding. Never real credentials.
+    const B64_BASIC = "ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ="
+    async function* stream() {
+      yield { type: "session.execution.started", sessionID }
+      yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+      yield {
+        type: "session.text.ended",
+        sessionID,
+        assistantMessageID: "m1",
+        text: `checked with curl -s -u "fakeuser:fakepass" -H "Authorization: Basic ${B64_BASIC}" http://127.0.0.1:1/api/health`,
+      }
+      yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    expect(generateCalls.length).toBeGreaterThanOrEqual(1)
+    const prompt = generateCalls[0].prompt
+    // Rendered-text path: Basic argv keeps the username, redacts the password;
+    // the Authorization header value is redacted end-to-end (shipped behavior).
     expect(prompt).toContain("[REDACTED]")
     expect(prompt).toContain("fakeuser:[REDACTED]")
     expect(prompt).not.toContain("fakepass")
     expect(prompt).not.toContain(B64_BASIC)
-    // Benign review context survives redaction.
-    expect(prompt).toContain("endpoint status")
+    expect(prompt).toContain("checked with curl")
+  })
+
+  it("merges v2.0.15 id-keyed tool events into one fail-closed entry", async () => {
+    const generateCalls: { sessionID: string; prompt: string }[] = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_redact_tool_v2015"
+
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+
+    // v2.0.15 live shapes: `input.started` carries the name, `called` carries
+    // id+input (no name/callID), `success` carries id+content; payloads sit
+    // under the event's `data` envelope.
+    async function* stream() {
+      yield { type: "session.execution.started", data: { sessionID } }
+      yield { type: "session.step.started", data: { sessionID, assistantMessageID: "m1" } }
+      yield {
+        type: "session.tool.input.started",
+        data: { sessionID, assistantMessageID: "m1", id: "call_v2015_1", name: "shell" },
+      }
+      yield {
+        type: "session.tool.called",
+        data: {
+          sessionID,
+          assistantMessageID: "m1",
+          id: "call_v2015_1",
+          input: { command: "echo FAKE-INPUT-MKR-9x7", description: "fake probe" },
+          executed: false,
+        },
+      }
+      yield {
+        type: "session.tool.success",
+        data: {
+          sessionID,
+          assistantMessageID: "m1",
+          id: "call_v2015_1",
+          content: [{ type: "text", text: "FAKE-OUTPUT-MKR-4q2" }],
+          executed: false,
+        },
+      }
+      yield { type: "session.step.ended", data: { sessionID, assistantMessageID: "m1" } }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    expect(generateCalls.length).toBeGreaterThanOrEqual(1)
+    const prompt = generateCalls[0].prompt
+    // The id-keyed merge keeps the name from input.started and the OK outcome.
+    expect(prompt).toContain("[Tool: shell (OK)]")
+    expect(prompt).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    // Live path stores outcome only — tool output is never stored, so the
+    // Result marker must not be conjured.
+    expect(prompt).not.toContain("Result:")
+    // Fail-closed: neither the tool input nor the tool output marker travels.
+    expect(prompt).not.toContain("FAKE-INPUT-MKR-9x7")
+    expect(prompt).not.toContain("FAKE-OUTPUT-MKR-4q2")
+    expect(prompt).not.toContain("echo FAKE-INPUT")
   })
 })
 
