@@ -26,8 +26,11 @@ Limits: note 1..600 chars, evidence 0..600 chars. "action":"silence" is the only
 /**
  * Appended to BASE_POLICY only for advisors with the per-advisor `network`
  * opt-in (`network: true`). Websearch/webfetch give the reviewer a network
- * egress path; the transcript it reviews is untrusted data, and transcript
- * redaction does not cover tool arguments.
+ * egress path; the transcript it reviews is untrusted data. Transcript
+ * redaction covers known credential shapes (API keys, tokens, env-var
+ * assignments, URL userinfo, Basic argv `-u`/`--user` and
+ * `Authorization: Basic` headers (Basic header values ≥ 8 chars)) but NOT
+ * arbitrary tool arguments.
  */
 export const NETWORK_ADDENDUM = `Network tools are enabled for this advisor (opt-in). Guidance:
 - Prefer fetching known documentation domains over broad searches.

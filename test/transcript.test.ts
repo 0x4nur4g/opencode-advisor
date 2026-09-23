@@ -106,6 +106,16 @@ describe("redactSecrets — extended formats (A4)", () => {
     ["cookie header value", "set-cookie: sessionid=abc123; HttpOnly"],
     ["URL userinfo", "https://alice:s3cr3tpass@internal.example.com/x"],
     ["existing-pattern sanity (ghp_)", "token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"],
+    ["curl -u argv Basic", 'curl -s -u fakeuser:fakepass http://127.0.0.1:1/api/health'],
+    ["curl -u quoted", 'curl -u "fakeuser:fakepass" http://127.0.0.1:1/api/health'],
+    ["curl --user space", 'curl --user fakeuser:fakepass http://127.0.0.1:1/x'],
+    ["curl --user= form", 'curl --user=fakeuser:fakepass http://127.0.0.1:1/x'],
+    ["curl -u JSON-escaped", 'Input: {"command":"curl -s -u \\"fakeuser:fakepass\\" http://127.0.0.1:1/api/health"}'],
+    ["curl -u JSON-array split", '["curl","-u","fakeuser:fakepass","http://127.0.0.1:1/x"]'],
+    ["curl -u empty username", 'curl -u :fakepass http://127.0.0.1:1/x'],
+    ["Authorization: Basic header", 'Authorization: Basic ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ='],
+    ["Authorization: Basic short 12ch value", 'Authorization: Basic dXNlcjpwYXNz'],
+    ["Authorization: Basic short 16ch value", 'Authorization: Basic YWRtaW46YWRtaW4='],
   ]
 
   it.each(POSITIVE)("redacts %s", (_label, input) => {
@@ -121,6 +131,42 @@ describe("redactSecrets — extended formats (A4)", () => {
     expect(out).not.toContain("MIIEpAIBAAKCAQEA7d8body")
   })
 
+  it("redacts Basic password but preserves username and command context", () => {
+    const out = redactSecrets('curl -s -u "fakeuser:fakepass" http://127.0.0.1:1/api/health')
+    expect(out).toContain("fakeuser:[REDACTED]")
+    expect(out).toContain("curl")
+    expect(out).toContain("127.0.0.1")
+    expect(out).not.toContain("fakepass")
+  })
+
+  it("redacts complete Authorization: Basic value, not only plaintext", () => {
+    const out = redactSecrets("Authorization: Basic ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ=")
+    expect(out).toContain("[REDACTED]")
+    expect(out).not.toContain("ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ=")
+    expect(out).not.toContain("fakeuser:fakebasicpassword")
+  })
+
+  it("Authorization: Basic redacts the complete value down to the 8-char floor", () => {
+    for (const token of ["dXNlcjpwYXNz", "YWRtaW46YWRtaW4=", "ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ="]) {
+      const out = redactSecrets(`Authorization: Basic ${token}`)
+      expect(out).toContain("[REDACTED]")
+      expect(out).not.toContain(token)
+      expect(out).toContain("Authorization: Basic")
+    }
+    // Degenerate value under the documented floor is left as-is.
+    expect(redactSecrets("Authorization: Basic YTpi")).toBe("Authorization: Basic YTpi")
+  })
+
+  it("combined argv + header transcript leaks neither plaintext nor encoded token", () => {
+    const out = redactSecrets(
+      'Input: {"command":"curl -s -u \\"fakeuser:fakepass\\" -H \\"Authorization: Basic ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ=\\" http://127.0.0.1:1/api/health"}',
+    )
+    expect(out).toContain("fakeuser:[REDACTED]")
+    expect(out).toContain("curl")
+    expect(out).not.toContain("fakepass")
+    expect(out).not.toContain("ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ=")
+  })
+
   const FALSE_POSITIVE: Array<[string, string]> = [
     ["task id with digits/hyphens", "task-1234567890123456789012345"],
     ["plain https URL", "https://example.com/path"],
@@ -128,6 +174,10 @@ describe("redactSecrets — extended formats (A4)", () => {
     ["public key block", "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----"],
     ["prose with the word cookie but no colon", "we discussed cookie handling at length today"],
     ["short sk- fragment under min length", "run sk-1 then sk-abc"],
+    ["user:pass prose without a curl flag", "we discussed user:pass conventions in the meeting"],
+    ["clock times with colons", "schedule 10:30 then 14:45 standup"],
+    ["host:port URL without userinfo", "connect to http://127.0.0.1:8080/api"],
+    ["degenerate Basic value under floor", 'Authorization: Basic YTpi'],
   ]
 
   it.each(FALSE_POSITIVE)("leaves %s unchanged", (_label, input) => {

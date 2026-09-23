@@ -110,6 +110,14 @@ export function redactSecrets(text: string): string {
   result = result.replace(/eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*/g, "[REDACTED]")
   // Authorization: Bearer <token> headers
   result = result.replace(/(?:authorization|auth)\s*[:=]\s*(?:bearer\s+)?[A-Za-z0-9+/=_-]{20,}/gi, "[REDACTED]")
+  // Authorization: Basic <base64> headers — complete value redacted. Lower floor
+  // than Bearer: base64(user:pass) is typically 8-24 chars; degenerate <8-char
+  // values are left as-is (documented limitation).
+  result = result.replace(/((?:authorization|auth)\s*[:=]\s*basic\s+)[A-Za-z0-9+/=_-]{8,}/gi, "$1[REDACTED]")
+  // Basic credentials in argv form (curl -u / --user user:pass), incl. quoted,
+  // JSON-escaped, and JSON-array split renderings. Keep flag + username for
+  // review context; redact only the password.
+  result = result.replace(/((?:-u|--user)(?:\s+|=|",\s*"))(\\?["']?)([^"'\s:,\\]{0,64}):([^"'\s\\,"]{1,128})/gi, "$1$2$3:[REDACTED]")
   // x-api-key / api-key headers
   result = result.replace(/(?:x-api-key|api[_-]?key)\s*[:=]\s*[A-Za-z0-9+/=_-]{12,}/gi, "[REDACTED]")
   // Env variable assignments with secret-like values

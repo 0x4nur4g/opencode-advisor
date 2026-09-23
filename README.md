@@ -166,7 +166,8 @@ Network tools are opt-in per advisor:
 `network` defaults to `false`. The advisor reviews untrusted transcript
 content; with network egress, injected instructions in that content can
 steer it to exfiltrate file secrets via fetch URLs or search queries
-(transcript redaction does not cover tool arguments). Opt in only if you
+(transcript redaction covers known credential shapes only, not arbitrary
+tool arguments). Opt in only if you
 accept that risk. Networked advisors get a policy addendum restricting
 what they may place into queries and URLs.
 
@@ -177,7 +178,7 @@ reviews do not invoke them.
 
 ## Privacy
 
-A cross-provider advisor means your transcript data reaches another provider. The plugin skips binary content, applies best-effort pattern-based redaction (API keys, tokens, env-var assignments) before dispatch, and does not log full prompts by default.
+A cross-provider advisor means your transcript data reaches another provider. The plugin skips binary content, applies best-effort pattern-based redaction (API keys, tokens, env-var assignments, URL userinfo, and Basic credentials in curl `-u`/`--user` argv and `Authorization: Basic` headers) before dispatch, and does not log full prompts by default. Redaction is pattern-based and best-effort: arbitrary tool arguments and unrecognized credential shapes are NOT redacted; Basic header values below 8 characters are not redacted.
 
 ## Known Limitation
 

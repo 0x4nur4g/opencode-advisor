@@ -24,7 +24,7 @@ OpenCode server process and handles all advisor review logic.
 | Severity-aware delivery | implemented explicit `delivery`/`resume` fields + post-only failure retry | nit/concern/blocker matrix with cooldown; advisory posts never rely on the host delivery default; a failed post is attempted once at emission plus at most 3 bounded retries on later session events (4 total post attempts) before abandonment — post-only, no regeneration — and dedupe commits only after successful admission |
 | Noise/dedupe suppression | implemented NFKC, FIFO, strict escalation | Code-enforced, not prompt-dependent |
 | Hazard quarantine | implemented provenance-aware blocklist | Output-only directives without matching evidence |
-| Secret redaction | implemented regex-based | PATs, API keys, JWTs, env vars |
+| Secret redaction | implemented regex-based | PATs, API keys, JWTs, env vars, URL userinfo, Basic credentials (curl `-u`/`--user` argv, `Authorization: Basic` headers); known credential shapes only (Basic header values below 8 characters are not redacted), not arbitrary tool arguments |
 | WATCHDOG.md discovery | implemented broad-to-specific | ~/.config/opencode/, project root -> session dir |
 | Multi-advisor fan-out | implemented parallel with semaphore | Configurable maxParallel |
 | Failure/backpressure | implemented retry, drop, halt | 3-attempt retry, 3-cycle halt |
@@ -112,7 +112,11 @@ The advisor reviews untrusted transcript content. With network egress,
 injected instructions in reviewed content can steer the unsupervised
 advisor to fetch attacker-controlled URLs whose query strings carry
 repository context or file secrets it just read — transcript redaction
-covers the prompt path, **not** tool arguments. Local read tools cannot
+covers known credential shapes on the prompt path (API keys, tokens,
+env-var assignments, URL userinfo, Basic credentials in `-u`/`--user`
+argv and `Authorization: Basic` headers — Basic header values below 8
+characters are not redacted) but not arbitrary tool
+arguments. Local read tools cannot
 leave the machine; network egress is a side effect. Opting in accepts
 this risk; the policy addendum then instructs the advisor to prefer
 known documentation domains and to never place file contents or secrets

@@ -1785,6 +1785,73 @@ describe("dispatch-path secret redaction", () => {
     expect(generateCalls[0].prompt).toContain("[REDACTED]")
     expect(generateCalls[0].prompt).not.toContain(RAW_GUIDE_KEY)
   })
+
+  it("tool-call transcript path redacts Basic argv and Authorization header before dispatch", async () => {
+    const generateCalls: { sessionID: string; prompt: string }[] = []
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          return { text: '{"action":"silence"}' }
+        },
+        synthetic: async () => {},
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async () => {},
+      },
+    } as any)
+    const opts = parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+    })
+    const runtime = new AdvisorRuntime(c, opts)
+    const sessionID = "ses_redact_tool_call"
+
+    await runtime.onContext({
+      sessionID,
+      agent: "default",
+      model: { id: "claude", providerID: "anthropic" },
+      system: [],
+      messages: [{ id: "seed", role: "user", content: "init" }],
+      tools: {},
+    })
+
+    // Both fixtures are fake: a fabricated username/password pair and its
+    // fabricated base64 encoding. Never real credentials.
+    const B64_BASIC = "ZmFrZXVzZXI6ZmFrZWJhc2ljcGFzc3dvcmQ="
+    async function* stream() {
+      yield { type: "session.execution.started", sessionID }
+      yield { type: "session.step.started", sessionID, assistantMessageID: "m1" }
+      yield {
+        type: "session.tool.called",
+        sessionID,
+        assistantMessageID: "m1",
+        callID: "call_1",
+        name: "bash",
+        input: {
+          command: `curl -s -u "fakeuser:fakepass" -H "Authorization: Basic ${B64_BASIC}" http://127.0.0.1:1/api/health`,
+        },
+      }
+      yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: "checked endpoint status for user fakeuser" }
+      yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
+    }
+    await runtime.consumeEvents(stream())
+    await new Promise((r) => setTimeout(r, 200))
+
+    expect(generateCalls.length).toBeGreaterThanOrEqual(1)
+    const prompt = generateCalls[0].prompt
+    expect(prompt).toContain("[Tool: bash")
+    expect(prompt).toContain("[REDACTED]")
+    expect(prompt).toContain("fakeuser:[REDACTED]")
+    expect(prompt).not.toContain("fakepass")
+    expect(prompt).not.toContain(B64_BASIC)
+    // Benign review context survives redaction.
+    expect(prompt).toContain("endpoint status")
+  })
 })
 
 describe("model resolution fallback", () => {
