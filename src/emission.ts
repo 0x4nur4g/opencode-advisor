@@ -232,16 +232,29 @@ export interface DeliveryDecision {
 
 /**
  * Delivery matrix:
- * | State            | nit   | concern | blocker              |
- * | Running          | queue | steer   | steer                |
- * | Idle terminal    | queue | queue   | steer (optional wake)|
- * | Idle incomplete  | queue | steer   | steer                |
- * | User interrupted | queue | queue   | queue                |
- * | Cooldown         | queue | queue   | queue                |
+ * | State            | nit    | concern | blocker                |
+ * | Running          | steer  | steer   | steer                  |
+ * | Idle terminal    | resume | resume  | resume (gated) / queue |
+ * | Idle incomplete  | resume | resume  | resume                 |
+ * | User interrupted | queue  | queue   | queue                  |
  *
  * Queue semantics: deliver=true, steer=false, resume=false.
  * Steer semantics: deliver=true, steer=true, resume depends on state.
  * Resume semantics: deliver=true, steer=true, resume=true.
+ *
+ * Running steer (attention parity): every severity steers at the next safe
+ * provider-turn boundary — a queued note would promote behind pending user
+ * turns (observed live 2026-09-24), strictly lower ordering than a normal
+ * chat message, which the host admits with default delivery "steer".
+ *
+ * Idle wake (attention parity, product requirement 2026-09-24): a note on an
+ * idle session resumes so it becomes the next turn's input — the same
+ * attention a chat message gets, never a lower-priority inbox artifact.
+ * Terminal blocker wake stays gated by `wakeOnTerminalBlocker` (documented
+ * opt-out). The user-interrupted gate deliberately stays queue: respect the
+ * user's stop — such notes promote on the next actionable turn instead of
+ * waking the session. Cooldown no longer gates delivery: every severity keeps
+ * its state-appropriate steer/resume.
  *
  * Emission state (dedupe/seen/recent notes) commits only after durable
  * admission of the corresponding advisory post.
@@ -256,36 +269,23 @@ export function decideDelivery(
     return { resume: false, deliver: true, steer: false }
   }
 
-  // Cooldown active: always queue, never steer/resume
-  if (state.cooldownRemaining > 0) {
-    return { resume: false, deliver: true, steer: false }
-  }
-
-  // Running: steers for concern/blocker, queues for nit
+  // Running: steers every severity — boundary steering is the running-session
+  // attention parity (a queued note promotes behind pending user turns).
   if (state.status === "running") {
-    const steer = severity === "concern" || severity === "blocker"
-    return { resume: false, deliver: true, steer }
+    return { resume: false, deliver: true, steer: true }
   }
 
-  // Idle terminal: queues for nit/concern; blocker may wake
+  // Idle terminal: wakes for nit/concern (attention parity — the note becomes
+  // the next turn's input); blocker wake stays gated by wakeOnTerminalBlocker.
   if (state.terminalAnswer) {
-    if (severity === "blocker" && wakeOnTerminalBlocker) {
-      return { resume: true, deliver: true, steer: true }
+    if (severity === "blocker" && !wakeOnTerminalBlocker) {
+      return { resume: false, deliver: true, steer: false }
     }
-    return { resume: false, deliver: true, steer: false }
+    return { resume: true, deliver: true, steer: true }
   }
 
-  // Idle incomplete: queues for nit; steers+resumes for concern/blocker
-  if (severity === "nit") {
-    return { resume: false, deliver: true, steer: false }
-  }
-
+  // Idle incomplete: every severity wakes and steers.
   return { resume: true, deliver: true, steer: true }
-}
-
-/** Cooldown arms only after an actual concern/blocker steer. */
-export function shouldArmCooldown(decision: DeliveryDecision): boolean {
-  return decision.steer
 }
 
 export function resetEmissionState(state: EmissionState): void {

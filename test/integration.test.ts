@@ -2750,6 +2750,7 @@ describe("passive injection end-to-end", () => {
 
   it("mixed-severity batch bundles both advisors' notes and routes by the strongest severity", async () => {
     const synthetics: SyntheticRecord[] = []
+    const interrupts: Array<{ sessionID: string }> = []
     const generateCalls: Array<{ sessionID: string; prompt: string }> = []
     const NIT_NOTE = "Trivial naming inconsistency in the catch block"
     const BLOCKER_NOTE = "The retry loop can commit partial state on abort"
@@ -2772,7 +2773,10 @@ describe("passive injection end-to-end", () => {
         synthetic: async (input: SyntheticRecord) => { synthetics.push(input) },
         prompt: async () => ({}),
         command: async () => ({}),
-        interrupt: async () => {},
+        interrupt: async (input: { sessionID: string }) => {
+          interrupts.push(input)
+          return { interrupted: true }
+        },
       },
     } as any)
     const opts = parseOptions({
@@ -2782,6 +2786,7 @@ describe("passive injection end-to-end", () => {
         { name: "Skeptic", instructions: "Challenge assumptions and cleanup risk. skeptic-marker" },
         { name: "Verifier", instructions: "Verify every claim against the transcript. verifier-marker" },
       ],
+      delivery: { hardInterruptBlockers: true },
     })
     const runtime = new AdvisorRuntime(c, opts)
     const sessionID = "ses_inject_mixed_severity"
@@ -2795,10 +2800,15 @@ describe("passive injection end-to-end", () => {
     expect(new Set(generateCalls.map((g) => g.sessionID)).size).toBe(2)
 
     const post = synthetics[0]
-    // Strongest severity from EITHER advisor controls delivery:
-    // running + blocker → steer (a nit winner would produce "queue").
+    // Strongest severity from EITHER advisor controls delivery: running +
+    // blocker → steer AND (hard interrupt explicitly opted in)
+    // interrupt-then-wake. The recorded interrupt is the severity
+    // discriminator: a running nit also steers now (attention parity) but
+    // never interrupts, and a concern never interrupts. So the interrupt below
+    // proves the blocker won.
     expect(post.delivery).toBe("steer")
-    expect(post.resume).toBe(false)
+    expect(post.resume).toBe(true)
+    expect(interrupts.map((i) => i.sessionID)).toEqual([sessionID])
     expect(post.metadata?.severity).toBe("blocker")
     expect(JSON.stringify(post.metadata?.advisors)).toContain("Skeptic")
     expect(JSON.stringify(post.metadata?.advisors)).toContain("Verifier")
@@ -2806,6 +2816,339 @@ describe("passive injection end-to-end", () => {
     expect(post.text).toContain(NIT_NOTE)
     expect(post.text).toContain(BLOCKER_NOTE)
     expect(post.metadata?.updateID).toBeTruthy()
+  })
+})
+
+describe("hard interrupt delivery (attention parity)", () => {
+  type Post = {
+    sessionID: string
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+    delivery?: string
+    resume?: boolean
+  }
+
+  type InterruptCall = { sessionID: string }
+  type Note = { severity: "nit" | "concern" | "blocker"; note: string }
+  type HardInterruptMetrics = { attempted: number; succeeded: number; failed: number }
+
+  const BLOCKER_NOTE = "The retry loop can commit partial state on abort"
+  const CONCERN_NOTE = "Narrow the catch block to the failing branch"
+  const NIT_NOTE = "Trivial naming inconsistency in the catch block"
+
+  interface HiInternals {
+    emission: EmissionState
+    pendingDelivery: Array<{ updateID: string; attempts: number; deliveryMode?: string; resumeFlag?: boolean }>
+    deliveryRetrying: boolean
+    processing: boolean
+  }
+
+  function internals(runtime: AdvisorRuntime, sessionID: string): HiInternals {
+    return (runtime as unknown as { primaries: Map<string, HiInternals> }).primaries.get(sessionID)!
+  }
+
+  function hardInterruptMetrics(runtime: AdvisorRuntime): HardInterruptMetrics {
+    const status = runtime.getStatus() as { hardInterrupt: HardInterruptMetrics }
+    return status.hardInterrupt
+  }
+
+  const SETTLE = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await SETTLE(5)
+    }
+  }
+
+  const hiOpts = (over: Record<string, unknown> = {}) => parseOptions({
+    enabled: true,
+    defaultModel: "anthropic/claude-sonnet-4-5#medium",
+    advisors: [{ name: "Skeptic" }],
+    ...over,
+    // Explicit opt-in for hard-interrupt cases; over.delivery keys (e.g.
+    // hardInterruptBlockers:false, immuneTurns) still win.
+    delivery: { hardInterruptBlockers: true, ...((over.delivery as Record<string, unknown> | undefined) ?? {}) },
+  })
+
+  /** Mock host recording interrupt/synthetic call ORDER and payloads. */
+  function hiCtx(cfg: {
+    noteFor?: (call: number) => Note
+    interrupt?: (input: InterruptCall) => Promise<{ interrupted?: boolean } | void>
+    synthetic?: (input: Post) => Promise<void>
+  } = {}) {
+    const synthetics: Post[] = []
+    const interrupts: InterruptCall[] = []
+    const order: string[] = []
+    const generateCalls: Array<{ sessionID: string; prompt: string }> = []
+    const noteFor = cfg.noteFor ?? (() => ({ severity: "blocker" as const, note: BLOCKER_NOTE }))
+    let call = 0
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          const n = noteFor(call++)
+          return { text: JSON.stringify({ action: "advise", severity: n.severity, note: n.note }) }
+        },
+        synthetic: async (input: Post) => {
+          order.push("synthetic")
+          synthetics.push(input)
+          if (cfg.synthetic) await cfg.synthetic(input)
+        },
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async (input: InterruptCall) => {
+          order.push("interrupt")
+          interrupts.push(input)
+          if (cfg.interrupt) return cfg.interrupt(input)
+          return { interrupted: true }
+        },
+      },
+    } as any)
+    return { c, synthetics, interrupts, order, generateCalls }
+  }
+
+  async function* hiLifecycle(
+    sessionID: string,
+    msgID: string,
+    tail: Array<Record<string, unknown>> = [],
+  ) {
+    yield { type: "session.execution.started", data: { sessionID } }
+    yield { type: "session.step.started", data: { sessionID, assistantMessageID: msgID } }
+    yield { type: "session.text.ended", data: { sessionID, assistantMessageID: msgID, text: "work" } }
+    for (const ev of tail) yield ev
+    yield { type: "session.step.ended", data: { sessionID, assistantMessageID: msgID } }
+  }
+
+  async function* singleEvent(event: Record<string, unknown>) {
+    yield event
+  }
+
+  it("interrupts a running blocker FIRST, then wakes the stopped session with the note", async () => {
+    const { c, synthetics, interrupts, order } = hiCtx()
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_running_blocker"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(1)
+    expect(interrupts[0].sessionID).toBe(sessionID)
+    // Order is load-bearing: note-then-interrupt parks the note (silent loss).
+    expect(order).toEqual(["interrupt", "synthetic"])
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(true)
+    expect(post.text).toContain(BLOCKER_NOTE)
+    expect(hardInterruptMetrics(runtime)).toEqual({ attempted: 1, succeeded: 1, failed: 0 })
+  })
+
+  it("never interrupts a running concern (steers only)", async () => {
+    const { c, synthetics, interrupts } = hiCtx({
+      noteFor: () => ({ severity: "concern", note: CONCERN_NOTE }),
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_running_concern"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+    expect(hardInterruptMetrics(runtime)).toEqual({ attempted: 0, succeeded: 0, failed: 0 })
+  })
+
+  it("never interrupts a running nit; the note steers at the boundary", async () => {
+    const { c, synthetics, interrupts } = hiCtx({
+      noteFor: () => ({ severity: "nit", note: NIT_NOTE }),
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_running_nit"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+  })
+
+  it("hardInterruptBlockers:false opts out (blocker still steers)", async () => {
+    const { c, synthetics, interrupts } = hiCtx()
+    const runtime = new AdvisorRuntime(c, hiOpts({ delivery: { hardInterruptBlockers: false } }))
+    const sessionID = "ses_hi_opt_out"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+  })
+
+  it("never interrupts after a user interrupt (queue row wins)", async () => {
+    const { c, synthetics, interrupts } = hiCtx()
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_user_interrupted"
+    await seedPrimary(runtime, sessionID)
+
+    const tail = [{ type: "session.execution.interrupted", data: { sessionID, reason: "user" } }]
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1", tail))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("queue")
+    expect(post.resume).toBe(false)
+  })
+
+  it("does not hard-interrupt during cooldown; the note still steers", async () => {
+    const { c, synthetics, interrupts } = hiCtx()
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_cooldown"
+    await seedPrimary(runtime, sessionID)
+    internals(runtime, sessionID).emission.cooldownRemaining = 2
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    // Cooldown gates only the hard interrupt; the running blocker note keeps
+    // its normal steer delivery (never queued or demoted).
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+  })
+
+  it("interrupt failure is non-fatal: the note still posts with the original decision", async () => {
+    const { c, synthetics, interrupts } = hiCtx({
+      interrupt: async () => { throw new Error("interrupt failed") },
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_interrupt_fails"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(1)
+    const post = synthetics[0]
+    // Original running decision: steer without wake. The interrupt is never retried.
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(false)
+    expect(hardInterruptMetrics(runtime)).toEqual({ attempted: 1, succeeded: 0, failed: 1 })
+  })
+
+  it("interrupt resolving {interrupted:false} still wakes (idle no-op race)", async () => {
+    const { c, synthetics, interrupts } = hiCtx({
+      interrupt: async () => ({ interrupted: false }),
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_idle_race"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(1)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(true)
+  })
+
+  it("wakes an idle-terminal concern (note becomes the next turn's input)", async () => {
+    const { c, synthetics, interrupts } = hiCtx({
+      noteFor: () => ({ severity: "concern", note: CONCERN_NOTE }),
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_idle_terminal"
+    await seedPrimary(runtime, sessionID)
+
+    const tail = [{ type: "session.execution.succeeded", data: { sessionID } }]
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1", tail))
+    await waitFor(() => synthetics.length === 1)
+
+    expect(interrupts).toHaveLength(0)
+    const post = synthetics[0]
+    expect(post.delivery).toBe("steer")
+    expect(post.resume).toBe(true)
+  })
+
+  it("an identical repeat blocker is deduped — no second interrupt", async () => {
+    const { c, synthetics, interrupts, generateCalls } = hiCtx()
+    // immuneTurns 0 removes cooldown from the equation: only dedupe can suppress.
+    const runtime = new AdvisorRuntime(c, hiOpts({ delivery: { immuneTurns: 0 } }))
+    const sessionID = "ses_hi_dedupe"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m2"))
+    await waitFor(() => generateCalls.length === 2 && !internals(runtime, sessionID).processing)
+    expect(interrupts).toHaveLength(1)
+    expect(synthetics).toHaveLength(1)
+  })
+
+  it("arms the immuneTurns cooldown after a hard-interrupt emission", async () => {
+    const { c, synthetics } = hiCtx()
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_cooldown_armed"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => synthetics.length === 1)
+
+    // Cooldown arms only after a RESOLVED successful hard interrupt (not for any
+    // steer); it decrements only on step ends.
+    expect(internals(runtime, sessionID).emission.cooldownRemaining).toBe(3)
+  })
+
+  it("a failed post after a successful interrupt retries with the effective resume/delivery", async () => {
+    let posts = 0
+    const { c, synthetics, interrupts, generateCalls } = hiCtx({
+      synthetic: async () => {
+        posts++
+        if (posts === 1) throw new Error("host post failed")
+      },
+    })
+    const runtime = new AdvisorRuntime(c, hiOpts())
+    const sessionID = "ses_hi_retry"
+    await seedPrimary(runtime, sessionID)
+
+    await runtime.consumeEvents(hiLifecycle(sessionID, "m1"))
+    await waitFor(() => internals(runtime, sessionID).pendingDelivery.length === 1)
+
+    const rt = internals(runtime, sessionID)
+    expect(interrupts).toHaveLength(1)
+    // Effective values captured at the original attempt (post-interrupt).
+    expect(rt.pendingDelivery[0].deliveryMode).toBe("steer")
+    expect(rt.pendingDelivery[0].resumeFlag).toBe(true)
+
+    // Next session event drives the post-only retry (no regeneration).
+    await runtime.consumeEvents(singleEvent({ type: "session.step.started", data: { sessionID, assistantMessageID: "m2" } }))
+    await waitFor(() => synthetics.length === 2 && internals(runtime, sessionID).pendingDelivery.length === 0)
+
+    // Verbatim effective delivery: resume stays true even though a recomputed
+    // decision (running + armed cooldown/userInterrupted) could park the note.
+    expect(synthetics[1].delivery).toBe("steer")
+    expect(synthetics[1].resume).toBe(true)
+    expect(generateCalls).toHaveLength(1)
+    expect(interrupts).toHaveLength(1)
+    expect(internals(runtime, sessionID).emission.seenAdvice.size).toBe(1)
   })
 })
 

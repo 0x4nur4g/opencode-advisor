@@ -4,7 +4,7 @@ import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import { deterministicSessionID, advisorAgentID } from "./options.js"
 import type { StepBuffer, ReviewUpdate } from "./transcript.js"
 import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
-import { createEmissionState, checkEmission, commitEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, shouldArmCooldown, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
+import { createEmissionState, checkEmission, commitEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
 import type { EmissionState, EmittedNote, AcceptedNote } from "./emission.js"
 import { runReview } from "./review.js"
 import { buildReviewerPrompt, BASE_POLICY } from "./prompt.js"
@@ -38,12 +38,40 @@ const RECONNECT_MAX_DELAY_MS = 16_000
 // ── Hard interruption stance ──
 
 /**
- * Hard interruption (calling `session.interrupt` to cancel an in-flight primary
- * tool) is **intentionally unsupported** in this release. The spec safety gate
- * (§8.1) defers it until user-vs-plugin interruption can be distinguished
- * reliably. Synthetic steer redirects a later boundary without cancelling
- * in-flight work. `hardInterruptBlockers` is accepted in config but ignored
- * at runtime.
+ * Hard interruption (calling `session.interrupt`) is implemented and
+ * probe-verified on opencode v2.0.15 (2026-09-24; probe scratch
+ * /tmp/opencode/cmd-hardi-probe-20260924/): the interrupt resolved in 10-12ms
+ * in all three probe variants and the calling plugin continuation survived in
+ * all three. The wake comes from `resume: true` on the note post, NOT from the
+ * posting order: variant C (note posted first, then an interrupt carrying
+ * resume) also woke the stopped session with exactly ONE successor turn
+ * seeded with the note as the next user input, same as the shipped order
+ * (variant B: interrupt FIRST, then note with `resume: true`). Variant A
+ * (wake-less note with `resume: false`, then a bare interrupt) parked the note
+ * inbox-only for the whole 24s probe window; production evidence shows
+ * terminated sessions hold such wake-less notes inbox-only for 15+ minutes
+ * until a future drain. We ship interrupt-first + `resume: true` because,
+ * when the interrupt call resolves, it yields exactly one successor turn
+ * seeded with the note in every observed variant (the probe covers the
+ * resolved path only, not a safety guarantee); a wake-less note followed by
+ * an interrupt parks until a future drain (silent loss while the session stays
+ * terminated). The `session.execution.interrupted` event with reason "user" is
+ * probe-OBSERVED; the plugin-side `userInterrupted` reaction is
+ * code+test-verified, not probe-observed.
+ *
+ * Guards: blocker-only, steer-only (never the user-interrupted row),
+ * running-only, `hardInterruptBlockers` explicit opt-in (default false), and
+ * no active interrupt cooldown. The interrupt call is a bare await with NO
+ * deadline or cancellation guarantee from the host: a hung `session.interrupt`
+ * can pin review processing indefinitely; we deliberately do not wrap it in
+ * `boundedCall` (a client-side timeout could cancel a later successor turn).
+ * Cooldown arms only after a resolved successful interrupt and throttles
+ * repeated hard interrupts only — notes of every severity keep their normal
+ * steer/resume delivery during cooldown. Repeat suppression after an interrupt
+ * also comes from the interrupt's `session.execution.interrupted` (reason
+ * "user", per the probe observation above) which sets `userInterrupted` and
+ * suppresses further steers until the next execution start. Net ceiling: at
+ * most one interrupt per cooldown window per session from this path.
  */
 
 // ── Helpers ──
@@ -186,6 +214,10 @@ export class AdvisorRuntime {
   // ── Per-advisor health & metrics ──
   private advisorHealth = new Map<string, AdvisorHealth>()
   private advisorMetrics = new Map<string, AdvisorMetrics>()
+
+  // ── Runtime-level hard-interrupt metrics ──
+  /** Counters for the blocker hard-interrupt path (attempted/succeeded/failed). */
+  private hardInterruptMetrics = { attempted: 0, succeeded: 0, failed: 0 }
 
   // ── Reconnect state ──
   private reconnectAttempt = 0
@@ -656,8 +688,11 @@ export class AdvisorRuntime {
               text: entry.body,
               description: entry.description,
               metadata: entry.metadata,
-              delivery: decision.steer ? "steer" : "queue",
-              resume: decision.resume,
+              // Effective values from the original attempt, verbatim: a
+              // recomputed decision could park a note that a successful
+              // hard interrupt already stopped the session for.
+              delivery: entry.deliveryMode,
+              resume: entry.resumeFlag,
             })
           } catch {
             if (entry.attempts >= MAX_DELIVERY_ATTEMPTS) {
@@ -865,14 +900,59 @@ export class AdvisorRuntime {
 
     const decision = decideDelivery(rt.emission, maxSeverity, this.options.delivery.wakeOnTerminalBlocker)
 
-    // Preserved/queued notes do not arm cooldown.
-    if (shouldArmCooldown(decision)) {
-      rt.emission.cooldownRemaining = this.options.delivery.immuneTurns
-    }
+    // Cooldown throttles repeated HARD INTERRUPTS only — never steers, resumes,
+    // or note delivery. Captured before the interrupt attempt; the arm happens
+    // only after a resolved successful interrupt (below).
+    const interruptCoolingDown = rt.emission.cooldownRemaining > 0
 
     // Explicit delivery mode + wake policy from the severity/state matrix;
     // never rely on the host's default delivery behavior.
     if (!decision.deliver) return
+
+    // Hard interrupt (blocker + running + explicit opt-in): interrupt the
+    // in-flight turn FIRST, then post the note with `resume: true`. The wake
+    // comes from the resume flag, not the order — variant C woke note-first
+    // when the interrupt carried resume; interrupt-first + resume is shipped
+    // because, when the call resolves, it yields exactly one successor turn
+    // seeded with the note in every observed variant (probe-verified on
+    // v2.0.15, 2026-09-24). A wake-less note followed by an interrupt parks
+    // until a future drain (variant A parked for the whole probe window;
+    // production: terminated sessions park 15+ minutes). Guards: blocker-only,
+    // steer-only (never the user-interrupted row), running-only, explicit
+    // `hardInterruptBlockers` opt-in (default false), and no active interrupt
+    // cooldown. The interrupt call is a bare await — the host documents no
+    // deadline or cancellation guarantee, so a hung call can pin review
+    // processing. Cooldown arms only after a resolved successful interrupt
+    // (below) and throttles repeated hard interrupts only; notes of every
+    // severity keep their normal steer/resume delivery during cooldown.
+    // Repeat suppression: the interrupt's `session.execution.interrupted`
+    // (reason "user") sets `userInterrupted` (blocks further steers until the
+    // next execution start); the cooldown armed below bounds repeats.
+    let effectiveResume = decision.resume
+    const deliveryMode: "steer" | "queue" = decision.steer ? "steer" : "queue"
+    if (
+      decision.steer
+      && maxSeverity === "blocker"
+      && this.options.delivery.hardInterruptBlockers === true
+      && rt.emission.status === "running"
+      && !interruptCoolingDown
+    ) {
+      this.hardInterruptMetrics.attempted++
+      try {
+        await this.ctx.session.interrupt({ sessionID: batch.sessionID })
+        // Resolved: true = preempted, false = idle no-op race — either way
+        // the note itself must wake the now-stopped session.
+        this.hardInterruptMetrics.succeeded++
+        effectiveResume = true
+        // Arm cooldown only now, after a resolved interrupt attempt: it
+        // bounds repeated hard interrupts, never note delivery.
+        rt.emission.cooldownRemaining = this.options.delivery.immuneTurns
+      } catch {
+        // Interrupt failed: fall through with the original decision. The note
+        // still posts; the interrupt itself is never retried.
+        this.hardInterruptMetrics.failed++
+      }
+    }
 
     try {
       await this.ctx.session.synthetic({
@@ -880,12 +960,16 @@ export class AdvisorRuntime {
         text: body,
         description,
         metadata,
-        delivery: decision.steer ? "steer" : "queue",
-        resume: decision.resume,
+        delivery: deliveryMode,
+        resume: effectiveResume,
       })
     } catch {
       // Delivery failure is non-fatal — primary continues; retain bounded
       // post-only retry state (emission state is NOT committed on failure).
+      // The retry re-posts with the EFFECTIVE delivery/resume actually
+      // attempted: post-interrupt the session is idle, and a recomputed queue
+      // decision would park the note (silent loss after a successful
+      // interrupt).
       rt.pendingDelivery.push({
         sessionID: batch.sessionID,
         updateID,
@@ -897,6 +981,8 @@ export class AdvisorRuntime {
         notes: accepted,
         epoch: rt.epoch,
         attempts: 1,
+        deliveryMode,
+        resumeFlag: effectiveResume,
       })
       while (rt.pendingDelivery.length > MAX_PENDING_DELIVERIES) rt.pendingDelivery.shift()
       console.warn(`[opencode.advisors] Advisory delivery deferred; retry scheduled (session ${batch.sessionID.slice(0, 8)})`)
@@ -1154,6 +1240,8 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         maxParallel: this.globalSemaphore.maxParallel,
         waiters: this.globalSemaphore.waiters.length,
       },
+      // Runtime-level (not per-advisor) hard-interrupt counters.
+      hardInterrupt: { ...this.hardInterruptMetrics },
       advisors: this.options.advisors.map((a) => ({
         name: a.name,
         slug: a.slug,
@@ -1202,13 +1290,18 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
   // ── Hard interruption reporting ──
 
   /**
-   * Hard interruption is intentionally unsupported per the spec safety gate
-   * (§8.1 / §28.5). `hardInterruptBlockers` is accepted in config but ignored
-   * at runtime. Synthetic steer redirects a later boundary without cancelling
-   * an in-flight tool. This method exists only to document the stance.
+   * Hard interruption is available (experimental, opt-in via
+   * `delivery.hardInterruptBlockers`, default false): blocker + running calls
+   * `ctx.session.interrupt` and, when the call resolves, posts the note with
+   * `resume: true` (interrupt first, note second — reverse order parks the
+   * note). The host documents no deadline or cancellation guarantee for this
+   * call, so a hung interrupt can pin review processing; probe evidence
+   * (opencode v2.0.15, 2026-09-24) covers the resolved path only, not a safety
+   * guarantee. See the stance comment at the top of this file for guards and
+   * repeat-suppression semantics.
    */
   isHardInterruptSupported(): boolean {
-    return false
+    return true
   }
 }
 
@@ -1273,6 +1366,10 @@ interface PendingDelivery {
   notes: AcceptedNote[]
   epoch: number
   attempts: number
+  /** Effective delivery mode actually attempted (post-interrupt retries must not recompute). */
+  deliveryMode: "steer" | "queue"
+  /** Effective resume flag actually attempted. */
+  resumeFlag: boolean
 }
 
 // ── Per-primary runtime ───

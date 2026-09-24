@@ -22,6 +22,7 @@ export interface ReviewOptions {
 export interface DeliveryOptions {
   immuneTurns?: number
   wakeOnTerminalBlocker?: boolean
+  /** Hard-interrupt a RUNNING primary on a blocker note, then wake it with the note. Default true; explicit false opts out. */
   hardInterruptBlockers?: boolean
 }
 
@@ -354,6 +355,10 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
   if (deliveryRaw.wakeOnTerminalBlocker !== undefined) {
     wakeOnTerminalBlocker = requireBool(deliveryRaw.wakeOnTerminalBlocker, "options.delivery.wakeOnTerminalBlocker")
   }
+  // Blocker interruption is opt-in (experimental): the host documents no
+  // AbortSignal/deadline or cancellation guarantee for `ctx.session.interrupt`,
+  // so a default-on interrupt could stall review processing indefinitely;
+  // explicit true opts in.
   let hardInterruptBlockers = false
   if (deliveryRaw.hardInterruptBlockers !== undefined) {
     hardInterruptBlockers = requireBool(deliveryRaw.hardInterruptBlockers, "options.delivery.hardInterruptBlockers")

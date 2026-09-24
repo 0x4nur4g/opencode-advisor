@@ -75,6 +75,8 @@ Key options (the full option set is defined in `src/options.ts`):
 | `review.maxParallel` | `3` | `1..8` |
 | `review.timeoutMs` | `30000` | `1000..120000` |
 | `delivery.immuneTurns` | `3` | `0..20` |
+| `delivery.wakeOnTerminalBlocker` | `true` | Blocker on an idle-terminal session wakes it with the note; `false` queues instead |
+| `delivery.hardInterruptBlockers` | `false` | Experimental opt-in. Blocker on a RUNNING session: interrupt the in-flight turn, then wake the stopped session with the note. The host documents no deadline/cancellation guarantee for `ctx.session.interrupt`; the bare call can stall review processing |
 
 Out-of-range values are rejected with a path-specific error, not silently clamped.
 
@@ -102,7 +104,9 @@ the host default is never relied on. A failed post is retained as bounded
 post-only retry state and re-posted on later session events (no regeneration,
 FIFO: one attempt at emission plus at most 3 bounded retries — 4 total post
 attempts — before abandonment). Emission dedupe state commits only after
-durable admission, so a lost post never silently suppresses the note.
+durable admission, so a lost post never silently suppresses the note. See
+[Attention parity and blocker interruption](#attention-parity-and-blocker-interruption-product-requirement-2026-09-24)
+for the full severity/state matrix and the blocker interrupt flow.
 
 Advisor sessions are created with the advisor's configured model bound
 explicitly at session creation (per-advisor override, else the plugin
@@ -122,6 +126,130 @@ session inbox without scheduling any model execution — invoking either command
 performs zero primary-model generation. They stay silent when invoked without a
 session (headless runs). There are no model-callable advisor tools and no manual
 review command.
+
+## Attention parity and blocker interruption (product requirement 2026-09-24)
+
+**Requirement:** every advisor note must be at least as visible/attended as a
+normal chat message to the session it reviews — never a lower-priority,
+invisible inbox artifact. Blockers may additionally interrupt the running
+target session, experimental and opt-in (see below).
+
+### Delivery matrix
+
+| State | nit | concern | blocker |
+|---|---|---|---|
+| Running | steer | steer | steer (interrupt-then-wake when `hardInterruptBlockers: true`) |
+| Idle terminal | resume | resume | resume when `wakeOnTerminalBlocker`; else queue |
+| Idle incomplete | resume | resume | resume |
+| User interrupted | queue | queue | queue |
+| Cooldown | steer/resume by state | steer/resume by state | steer/resume by state |
+
+- `steer` = admitted at the next safe provider-turn boundary; the note keeps
+  its synthetic advisor provenance and does not impersonate a user or system
+  message — the host picks the boundary, which is not necessarily the same
+  scheduling or authority as a normal user message. A `queue` delivery
+  promotes behind pending user turns, which live observation on 2026-09-24
+  confirmed is strictly lower ordering.
+- `resume` = wake the idle session so the note becomes the next turn's input
+  (one drain, exactly one successor provider turn).
+- Only user-interrupted sessions queue; an idle-terminal blocker with an
+  explicit `delivery.wakeOnTerminalBlocker: false` also queues — every other
+  note steers or resumes by state, cooldown included.
+- Blocker + running + `delivery.hardInterruptBlockers: true` (experimental,
+  default `false`): the plugin calls `ctx.session.interrupt` first and then
+  posts the note with `resume: true` (interrupt FIRST, note SECOND). When the
+  call resolves, the interrupted turn ends and the note wakes the session as
+  the next turn's input — one successor turn. The reverse order is forbidden: a
+  note posted before the interrupt stays inbox-only indefinitely (silent loss),
+  observed in the 2026-09-24 single-file host-ordering probe on opencode
+  v2.0.15, which covers only the resolved path. The host documents no
+  AbortSignal/deadline/cancellation guarantee for this RPC: the call is a bare
+  await and can stall review processing.
+
+### Interrupt loss, as the user sees it
+
+The in-flight turn is aborted: unsettled tool calls fail with
+`Tool execution interrupted`, partial assistant text is retained, the execution
+outcome is `interrupted`, and then the resumed turn attends the note. The
+interrupt fires `session.execution.interrupted` with `reason: "user"` — from the
+host's perspective it is indistinguishable from a user stop, and the plugin
+treats it the same way (further steers are suppressed until the next execution
+start; the armed cooldown bounds the next interrupt).
+
+### Authority boundary
+
+Notes travel only through `ctx.session.synthetic`: the transcript types them as
+synthetic messages with the advisor's XML attribution in the body
+(`<advisory advisor="..." severity="...">`). The plugin never writes
+system/developer authority, never injects a `session.prompt` user message, and
+never impersonates user consent.
+
+### Residual non-parity (accepted, by design)
+
+Only user-interrupted sessions deliberately stay `queue` (plus the explicit
+`delivery.wakeOnTerminalBlocker: false` case for idle-terminal blockers):
+
+- **User interrupted** — after the user stops a turn, advisories must not
+  restart it. This is a user-preserved safeguard.
+
+Cooldown is not a delivery exception: it arms only after a resolved opt-in hard
+interrupt and suppresses repeated hard INTERRUPTS only. Notes keep their
+state-appropriate steer/resume during cooldown. Queued notes are not lost: they
+promote on the next actionable turn instead of waking the session.
+
+### Rate and cost
+
+Each wake is one successor provider turn (≈ 1 model request) plus the reviewer
+generation that produced the note. A hard interrupt resolved in ≈ 10 ms in the
+single v2.0.15 host-ordering probe (2026-09-24) — a dated observation of the
+resolved path, not a general latency ceiling (the call has no host deadline).
+
+Loop bounding:
+
+- the cooldown (`immuneTurns`, default 3) arms only after a resolved opt-in hard
+  interrupt and decrements on step ends; it suppresses repeated hard INTERRUPTS
+  only — notes are never queued or demoted by it;
+- severity-escalation dedupe is bounded (4096 entries) and suppresses identical
+  notes; only an escalated severity re-emits. Paraphrased notes are not deduped
+  and can wake again;
+- the noise filter drops low-signal notes, reviewers see their own prior notes
+  (`priorAdvice`), and repeated reviewer failure halts the advisor;
+- the interrupt path additionally requires blocker + running + a steered
+  non-user-interrupted row + no active cooldown, so the interrupt ceiling is ≈ 1
+  per cooldown window per session.
+
+Honest limit: **there is no hard per-session reviewer/wake/spend cap.** The
+exact-note dedupe bound above is the only repeat suppression; paraphrased notes
+can wake again, and the model unit price is unknown, so spend is not
+quantified.
+
+### Historical backlog (not retroactive)
+
+This change affects only NEW emissions. Already-parked inbox notes (~10-12
+across 14 sessions as of 2026-09-24) are NOT auto-drained: there is no polling,
+no scheduler, no timers. They promote only if their session naturally runs
+again.
+
+### Scope
+
+The mechanism is session-level and identical for worker/lead/orchestrator
+target sessions: the plugin reviews any session in the registered directory and
+posts to THAT session. There is no automatic cross-session parent broadcast in
+the host — a completed child's wake is attended in the child's own transcript;
+parent-side visibility is outside this plugin.
+
+### Testable acceptance criteria
+
+- fake blocker control (running session, `hardInterruptBlockers: true`):
+  `session.interrupt` fired, the note is in the transcript, and the resumed
+  turn contains a model ACK;
+- fake concern and nit controls (running session): no interrupt; nit still
+  steers at a boundary;
+- idle-terminal concern/nit: the session wakes and the note is the next turn's
+  input;
+- user-interrupt control: no interrupt, no wake (queued);
+- repeated identical note: deduped, no second interrupt;
+- completed-child wake: attended in the child's own transcript.
 
 ## Bundle
 

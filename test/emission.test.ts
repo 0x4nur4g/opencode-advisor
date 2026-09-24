@@ -6,7 +6,6 @@ import {
   buildAdvisoryBody,
   buildAdvisoryDescription,
   decideDelivery,
-  shouldArmCooldown,
   resetEmissionState,
 } from "../src/emission.js"
 import type { AcceptedNote, EmissionState, EmittedNote } from "../src/emission.js"
@@ -109,114 +108,89 @@ describe("buildAdvisoryDescription", () => {
 })
 
 describe("decideDelivery", () => {
+  /** Build an emission state with overrides applied (defaults: idle, incomplete). */
+  function stateWith(over: Partial<EmissionState>): EmissionState {
+    return Object.assign(createEmissionState(), over)
+  }
+
+  it("steers nit when running (boundary parity, no resume)", () => {
+    const d = decideDelivery(stateWith({ status: "running" }), "nit", true)
+    expect(d).toEqual({ resume: false, deliver: true, steer: true })
+  })
+
   it("steers concern when running (no resume)", () => {
-    const state = createEmissionState()
-    state.status = "running"
-    const d = decideDelivery(state, "concern", true)
-    expect(d.resume).toBe(false)
-    expect(d.deliver).toBe(true)
-    expect(d.steer).toBe(true)
+    const d = decideDelivery(stateWith({ status: "running" }), "concern", true)
+    expect(d).toEqual({ resume: false, deliver: true, steer: true })
   })
 
-  it("queues nit when running", () => {
-    const state = createEmissionState()
-    state.status = "running"
-    const d = decideDelivery(state, "nit", true)
-    expect(d.resume).toBe(false)
-    expect(d.steer).toBe(false)
+  it("steers blocker when running (no resume)", () => {
+    const d = decideDelivery(stateWith({ status: "running" }), "blocker", true)
+    expect(d).toEqual({ resume: false, deliver: true, steer: true })
   })
 
-  it("preserves terminal concern without steer", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = true
-    const d = decideDelivery(state, "concern", true)
-    expect(d.resume).toBe(false)
-    expect(d.deliver).toBe(true)
-    expect(d.steer).toBe(false)
+  it("wakes terminal nit with steer", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: true }), "nit", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
+  })
+
+  it("wakes terminal concern with steer", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: true }), "concern", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
   })
 
   it("wakes terminal blocker with steer", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = true
-    const d = decideDelivery(state, "blocker", true)
-    expect(d.resume).toBe(true)
-    expect(d.steer).toBe(true)
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: true }), "blocker", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
   })
 
-  it("does not wake terminal blocker when disabled", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = true
-    const d = decideDelivery(state, "blocker", false)
-    expect(d.resume).toBe(false)
-    expect(d.steer).toBe(false)
+  it("queues terminal blocker when wakeOnTerminalBlocker is disabled", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: true }), "blocker", false)
+    expect(d).toEqual({ resume: false, deliver: true, steer: false })
   })
 
-  it("suppresses resume when user interrupted", () => {
-    const state = createEmissionState()
-    state.userInterrupted = true
-    const d = decideDelivery(state, "blocker", true)
-    expect(d.resume).toBe(false)
-    expect(d.steer).toBe(false)
+  it("still wakes terminal nit/concern when blocker wake is disabled", () => {
+    for (const severity of ["nit", "concern"] as const) {
+      const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: true }), severity, false)
+      expect(d).toEqual({ resume: true, deliver: true, steer: true })
+    }
   })
 
-  it("suppresses resume during cooldown", () => {
-    const state = createEmissionState()
-    state.cooldownRemaining = 2
-    const d = decideDelivery(state, "concern", true)
-    expect(d.resume).toBe(false)
-    expect(d.steer).toBe(false)
+  it("suppresses resume when user interrupted (every severity)", () => {
+    for (const severity of ["nit", "concern", "blocker"] as const) {
+      const d = decideDelivery(stateWith({ userInterrupted: true }), severity, true)
+      expect(d).toEqual({ resume: false, deliver: true, steer: false })
+    }
   })
 
-  it("resumes idle incomplete concern with steer", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = false
-    const d = decideDelivery(state, "concern", true)
-    expect(d.resume).toBe(true)
-    expect(d.steer).toBe(true)
-  })
-})
-
-describe("shouldArmCooldown", () => {
-  it("arms after steered concern", () => {
-    const state = createEmissionState()
-    state.status = "running"
-    const d = decideDelivery(state, "concern", true)
-    expect(shouldArmCooldown(d)).toBe(true)
+  it("does not demote during cooldown: running steers every severity (no resume)", () => {
+    for (const severity of ["nit", "concern", "blocker"] as const) {
+      const d = decideDelivery(stateWith({ cooldownRemaining: 2, status: "running" }), severity, true)
+      expect(d).toEqual({ resume: false, deliver: true, steer: true })
+    }
   })
 
-  it("arms after steered blocker", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = false
-    const d = decideDelivery(state, "blocker", true)
-    expect(shouldArmCooldown(d)).toBe(true)
+  it("wakes idle incomplete nit with steer", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: false }), "nit", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
   })
 
-  it("does not arm after nit", () => {
-    const state = createEmissionState()
-    state.status = "running"
-    const d = decideDelivery(state, "nit", true)
-    expect(shouldArmCooldown(d)).toBe(false)
+  it("wakes idle incomplete concern with steer", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: false }), "concern", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
   })
 
-  it("does not arm when interrupted", () => {
-    const state = createEmissionState()
-    state.userInterrupted = true
-    const d = decideDelivery(state, "blocker", true)
-    expect(shouldArmCooldown(d)).toBe(false)
+  it("wakes idle incomplete blocker with steer", () => {
+    const d = decideDelivery(stateWith({ status: "idle", terminalAnswer: false }), "blocker", true)
+    expect(d).toEqual({ resume: true, deliver: true, steer: true })
   })
 
-  it("does not arm for preserved terminal concern", () => {
-    const state = createEmissionState()
-    state.status = "idle"
-    state.terminalAnswer = true
-    const d = decideDelivery(state, "concern", true)
-    expect(d.steer).toBe(false)
-    expect(shouldArmCooldown(d)).toBe(false)
+  it("userInterrupted wins over cooldown and running", () => {
+    const d = decideDelivery(
+      stateWith({ userInterrupted: true, cooldownRemaining: 2, status: "running" }),
+      "blocker",
+      true,
+    )
+    expect(d).toEqual({ resume: false, deliver: true, steer: false })
   })
 })
 

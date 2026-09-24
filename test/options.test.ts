@@ -86,6 +86,22 @@ describe("parseOptions", () => {
     expect(opts.delivery.hardInterruptBlockers).toBe(false)
   })
 
+  it("parses delivery.hardInterruptBlockers explicit true opt-in", () => {
+    const opts = parseOptions({ enabled: true, delivery: { hardInterruptBlockers: true } })
+    expect(opts.delivery.hardInterruptBlockers).toBe(true)
+  })
+
+  it("parses delivery.hardInterruptBlockers explicit false opt-out", () => {
+    const opts = parseOptions({ enabled: true, delivery: { hardInterruptBlockers: false } })
+    expect(opts.delivery.hardInterruptBlockers).toBe(false)
+  })
+
+  it("rejects non-boolean delivery.hardInterruptBlockers", () => {
+    expect(() =>
+      parseOptions({ enabled: true, delivery: { hardInterruptBlockers: "yes" as unknown as boolean } }),
+    ).toThrow(/hardInterruptBlockers/)
+  })
+
   it("rejects maxParallel outside 1..8", () => {
     expect(() => parseOptions({ enabled: true, review: { maxParallel: 100 } })).toThrow(/maxParallel must be 1\.\.8/)
     expect(() => parseOptions({ enabled: true, review: { maxParallel: 0 } })).toThrow(/maxParallel must be 1\.\.8/)

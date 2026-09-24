@@ -93,7 +93,10 @@ export interface SessionApiLite {
     delivery?: "steer" | "queue"
     resume?: boolean
   }): Promise<unknown>
-  interrupt(input: { sessionID: string }): Promise<void>
+  /** Interrupt a running session's execution. Resolves `{ interrupted }` on
+   *  hosts that report the outcome (true = preempted, false = idle no-op
+   *  race); nothing is assumed about the return value. */
+  interrupt(input: { sessionID: string }): Promise<{ interrupted?: boolean } | void>
 }
 
 /** Event subscription surface (host-injected; typed adapter in context.ts).
