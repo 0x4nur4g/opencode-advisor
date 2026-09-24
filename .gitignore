@@ -6,3 +6,4 @@ dist/
 *.bak
 service.json
 .DS_Store
+/AGENTS.md
