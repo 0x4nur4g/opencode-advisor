@@ -1786,7 +1786,7 @@ describe("dispatch-path secret redaction", () => {
     expect(generateCalls[0].prompt).not.toContain(RAW_GUIDE_KEY)
   })
 
-  it("tool-call transcript path excludes tool-input values (fail-closed) before dispatch", async () => {
+  it("tool-call transcript path carries bounded tool-input values with Basic redaction before dispatch", async () => {
     const generateCalls: { sessionID: string; prompt: string }[] = []
     const c = mockCtx({
       session: {
@@ -1836,8 +1836,8 @@ describe("dispatch-path secret redaction", () => {
           command: `curl -s -u "fakeuser:fakepass" -H "Authorization: Basic ${B64_BASIC}" http://127.0.0.1:1/api/health`,
         },
       }
-      // Deliberately credential-free narration: the argv above reaches the
-      // prompt by no path, so the bare-username absence check stays meaningful.
+      // Deliberately credential-free narration: the redacted argv rendering in
+      // the prompt can only come from the tool-input path.
       yield { type: "session.text.ended", sessionID, assistantMessageID: "m1", text: "checked endpoint status for the diagnostic" }
       yield { type: "session.step.ended", sessionID, assistantMessageID: "m1" }
     }
@@ -1847,14 +1847,14 @@ describe("dispatch-path secret redaction", () => {
     expect(generateCalls.length).toBeGreaterThanOrEqual(1)
     const prompt = generateCalls[0].prompt
     expect(prompt).toContain("[Tool: bash (OK)]")
-    expect(prompt).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
-    // Live path stores outcome only — the Result marker must not be conjured.
+    // Full reviewer visibility: the bounded tool input renders; redactSecrets
+    // masks the Basic password and the Authorization header value.
+    expect(prompt).toContain("fakeuser:[REDACTED]")
+    expect(prompt).toContain("curl -s")
+    // No tool.success in this stream: no stored result, no Result line.
     expect(prompt).not.toContain("Result:")
-    // Fail-closed: no tool-input value (argv, credential, or header) travels.
-    expect(prompt).not.toContain("fakeuser")
     expect(prompt).not.toContain("fakepass")
     expect(prompt).not.toContain(B64_BASIC)
-    expect(prompt).not.toContain("curl -s")
     // Benign review context survives.
     expect(prompt).toContain("endpoint status")
   })
@@ -1921,7 +1921,7 @@ describe("dispatch-path secret redaction", () => {
     expect(prompt).toContain("checked with curl")
   })
 
-  it("merges v2.0.15 id-keyed tool events into one fail-closed entry", async () => {
+  it("merges v2.0.15 id-keyed tool events into one entry with bounded values", async () => {
     const generateCalls: { sessionID: string; prompt: string }[] = []
     const c = mockCtx({
       session: {
@@ -1994,14 +1994,10 @@ describe("dispatch-path secret redaction", () => {
     const prompt = generateCalls[0].prompt
     // The id-keyed merge keeps the name from input.started and the OK outcome.
     expect(prompt).toContain("[Tool: shell (OK)]")
-    expect(prompt).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
-    // Live path stores outcome only — tool output is never stored, so the
-    // Result marker must not be conjured.
-    expect(prompt).not.toContain("Result:")
-    // Fail-closed: neither the tool input nor the tool output marker travels.
-    expect(prompt).not.toContain("FAKE-INPUT-MKR-9x7")
-    expect(prompt).not.toContain("FAKE-OUTPUT-MKR-4q2")
-    expect(prompt).not.toContain("echo FAKE-INPUT")
+    // Full reviewer visibility: bounded input and result values both travel.
+    expect(prompt).toContain("FAKE-INPUT-MKR-9x7")
+    expect(prompt).toContain("FAKE-OUTPUT-MKR-4q2")
+    expect(prompt).toContain("  Result: FAKE-OUTPUT-MKR-4q2")
   })
 })
 

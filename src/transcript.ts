@@ -208,11 +208,12 @@ export function renderTranscript(
   for (const [, tool] of buffer.tools) {
     const status = tool.failed ? "FAILED" : "OK"
     parts.push(`[Tool: ${tool.name} (${status})]`)
-    // Fail-closed: tool argument/result values are never rendered into the
-    // reviewer transcript (they are not redacted end-to-end); only identity
-    // and outcome travel. The buffer may hold raw values in local memory.
-    if (tool.input) parts.push("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
-    if (tool.result) parts.push("  Result: [excluded from review: tool output is not redacted end-to-end]")
+    // Full reviewer visibility (user directive 2026-09-24): bounded tool
+    // argument and output values travel with the step. The dispatch path
+    // wraps the rendered transcript in redactSecrets so recognized
+    // credential values are masked; advisory self-exclusion stays upstream.
+    if (tool.input) parts.push(`  Input: ${boundText(tool.input, 2000)}`)
+    if (tool.result !== undefined) parts.push(`  Result: ${tool.result.trim() ? boundText(tool.result, 2000) : "(no output)"}`)
   }
 
   const result = parts.join("\n")

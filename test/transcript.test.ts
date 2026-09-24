@@ -16,31 +16,37 @@ function makeBuffer(text: string[] = [], reasoning: string[] = [], tools: Map<st
 }
 
 describe("renderTranscript", () => {
-  it("renders text and tool identity/outcome — never tool values (fail-closed)", () => {
+  it("renders bounded tool input and result values (full reviewer visibility)", () => {
     const tools = new Map([["call1", { name: "read", input: '{"path":"foo.ts"}', result: "file contents" }]])
     const buf = makeBuffer(["Hello world"], [], tools)
     const result = renderTranscript(buf, 30000, "build", { id: "claude", providerID: "anthropic" })
     expect(result).toContain("[Assistant] Hello world")
     expect(result).toContain("[Tool: read (OK)]")
-    // Fail-closed: tool argument/result VALUES never render into the transcript.
-    expect(result).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
-    expect(result).toContain("  Result: [excluded from review: tool output is not redacted end-to-end]")
-    expect(result).not.toContain("foo.ts")
-    expect(result).not.toContain("file contents")
+    // Full reviewer visibility (user directive 2026-09-24): bounded tool
+    // argument and result VALUES render; redaction happens at dispatch.
+    expect(result).toContain('  Input: {"path":"foo.ts"}')
+    expect(result).toContain("  Result: file contents")
     expect(result).toContain("Agent: build")
     expect(result).toContain("Model: anthropic/claude")
   })
 
-  it("renders only the input exclusion marker when no result is present (live path shape)", () => {
-    // The live path never stores tool results (outcome only), so its entries
-    // carry input but no result — the Result marker must not be conjured.
+  it("renders the input value and no Result line when no result was stored (live shape before success)", () => {
+    // Before `session.tool.success` the entry carries input but no result
+    // field — the Result line must not be conjured from nothing.
     const tools = new Map([["call1", { name: "shell", input: '{"command":"curl -s http://127.0.0.1:1/x"}' }]])
     const buf = makeBuffer([], [], tools)
     const result = renderTranscript(buf, 30000, "a", { id: "m", providerID: "p" })
     expect(result).toContain("[Tool: shell (OK)]")
-    expect(result).toContain("  Input: [excluded from review: tool arguments are not redacted end-to-end]")
+    expect(result).toContain('  Input: {"command":"curl -s http://127.0.0.1:1/x"}')
     expect(result).not.toContain("Result:")
-    expect(result).not.toContain("127.0.0.1")
+  })
+
+  it("renders (no output) for a stored but empty result", () => {
+    const tools = new Map([["call1", { name: "read", input: '{"path":"foo.ts"}', result: "" }]])
+    const buf = makeBuffer([], [], tools)
+    const result = renderTranscript(buf, 30000, "a", { id: "m", providerID: "p" })
+    expect(result).toContain("[Tool: read (OK)]")
+    expect(result).toContain("  Result: (no output)")
   })
 
   it("includes reasoning", () => {

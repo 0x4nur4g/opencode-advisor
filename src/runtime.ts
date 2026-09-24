@@ -443,7 +443,11 @@ export class AdvisorRuntime {
       case "session.tool.failed": {
         const assistantMessageID = payload.assistantMessageID as string
         const toolID = (payload.id ?? payload.callID) as string
-        if (assistantMessageID && toolID) this.onToolResult(rt, assistantMessageID, toolID, type === "session.tool.failed")
+        // Full reviewer visibility (user directive 2026-09-24): bounded result
+        // content travels with the outcome; redactSecrets masks credential
+        // values before dispatch (see onStepEnded).
+        const content = payload.content
+        if (assistantMessageID && toolID) this.onToolResult(rt, assistantMessageID, toolID, type === "session.tool.failed", content)
         break
       }
       case "session.compaction.ended":
@@ -632,21 +636,45 @@ export class AdvisorRuntime {
     buffer.tools.set(toolID, {
       name: resolved,
       // Defensive: a build that omits `input` on `called` must not crash the
-      // event loop (JSON.stringify(undefined) is not a string). Values stay
-      // local to the buffer and are never rendered into reviewer transcripts.
+      // event loop (JSON.stringify(undefined) is not a string). Bounded values
+      // feed the reviewer transcript; redactSecrets masks recognized credential
+      // values before dispatch (user directive 2026-09-24).
       input: input == null ? undefined : JSON.stringify(input).slice(0, 2000),
+      // Re-fire preservation: an upsert without `result` must not wipe a
+      // stored result (mirrors `failed`).
+      result: existing?.result,
       failed: existing?.failed,
     })
   }
 
-  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, toolID: string, failed: boolean): void {
+  private onToolResult(rt: PrimaryRuntime, assistantMessageID: string, toolID: string, failed: boolean, content?: unknown): void {
     const buffer = rt.stepBuffers.get(assistantMessageID)
     if (!buffer) return
     const tool = buffer.tools.get(toolID)
     if (!tool) return
-    // Outcome only. Result content is excluded from reviewer transcripts
-    // (fail-closed) and is never stored, so no rendering path can leak it.
     tool.failed = failed
+    // Full reviewer visibility (user directive 2026-09-24): bounded result
+    // content is stored and rendered; redactSecrets masks recognized
+    // credential values before dispatch (see onStepEnded). Content decoding
+    // mirrors the canonical path (transcript.ts extractToolCalls).
+    if (content != null) {
+      let result = ""
+      if (typeof content === "string") {
+        result = content
+      } else if (Array.isArray(content)) {
+        // Content blocks: [{ type: "text", text: "..." }, ...]
+        const texts: string[] = []
+        for (const block of content as unknown[]) {
+          if (block == null || typeof block !== "object") continue
+          const b = block as Record<string, unknown>
+          if (typeof b.text === "string") texts.push(b.text)
+        }
+        result = texts.join("\n")
+      } else {
+        try { result = JSON.stringify(content) } catch { result = String(content) }
+      }
+      tool.result = result.slice(0, 2000)
+    }
   }
 
   private onHistoryRewrite(rt: PrimaryRuntime): void {

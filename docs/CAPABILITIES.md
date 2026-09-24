@@ -25,7 +25,7 @@ OpenCode server process and handles all advisor review logic.
 | Attention parity + hard interrupt | implemented (experimental opt-in; single-file host-ordering probe on opencode v2.0.15, 2026-09-24, resolved path only) | Running notes of every severity steer at the next safe provider-turn boundary (a queued note promotes behind pending user turns). Idle nit/concern notes wake the session (`resume:true`; one successor turn); idle blocker wake stays gated by `delivery.wakeOnTerminalBlocker`. Blocker + running + `delivery.hardInterruptBlockers: true` (experimental, default `false`) calls `ctx.session.interrupt` FIRST, then posts the note with `resume:true` — when the call resolves, one successor turn; reverse order parks the note (silent loss). The host documents no AbortSignal/deadline/cancellation guarantee for this RPC: the bare await can hang review processing. Guards: blocker-only + running-only + steered non-user-interrupted row + no active `immuneTurns` cooldown + the interrupt's own `userInterrupted` event ≈ at most one hard interrupt per cooldown window per session. Cooldown arms only after a resolved successful interrupt and throttles repeated hard INTERRUPTS only; user-interrupted (and explicit `wakeOnTerminalBlocker:false`) are the only queue exceptions. Runtime-level attempted/succeeded/failed counters on `getStatus()` |
 | Noise/dedupe suppression | implemented NFKC, FIFO, strict escalation | Code-enforced, not prompt-dependent |
 | Hazard quarantine | implemented provenance-aware blocklist | Output-only directives without matching evidence |
-| Tool-value exclusion + secret redaction | implemented fail-closed | Tool arguments and tool results/outputs are excluded from reviewer transcripts entirely (fail-closed — not redacted end-to-end); the remaining narration/reasoning gets regex redaction for PATs, API keys, JWTs, env vars, URL userinfo, and Basic credentials (curl `-u`/`--user` argv, `Authorization: Basic` headers); known credential shapes only (Basic header values below 8 characters are not redacted) |
+| Full tool-value visibility + secret-value masking | implemented | bounded (2000-char) tool arguments and results are included in reviewer transcripts (user directive 2026-09-24); `redactSecrets` masks recognized credential values (PATs, API keys, JWTs, env vars, URL userinfo, Basic credentials in curl `-u`/`--user` argv and `Authorization: Basic` headers; Basic header values below 8 characters are not redacted) |
 | WATCHDOG.md discovery | implemented broad-to-specific | ~/.config/opencode/, project root -> session dir |
 | Multi-advisor fan-out | implemented parallel with semaphore | Configurable maxParallel |
 | Failure/backpressure | implemented retry, drop, halt | 3-attempt retry, 3-cycle halt |
@@ -112,12 +112,14 @@ permissions are reserved for a future tool-capable review loop.
 The advisor reviews untrusted transcript content. With network egress,
 injected instructions in reviewed content can steer the unsupervised
 advisor to fetch attacker-controlled URLs whose query strings carry
-repository context or file secrets it just read — transcript redaction
-covers known credential shapes on the prompt path (API keys, tokens,
-env-var assignments, URL userinfo, Basic credentials in `-u`/`--user`
-argv and `Authorization: Basic` headers — Basic header values below 8
-characters are not redacted) but not arbitrary tool
-arguments. Local read tools cannot
+repository context or file secrets it just read — reviewer transcripts
+include bounded tool arguments and results (full reviewer visibility,
+user directive 2026-09-24), and `redactSecrets` masks recognized
+credential shapes before dispatch (API keys, tokens, env-var assignments,
+URL userinfo, Basic credentials in `-u`/`--user` argv and
+`Authorization: Basic` headers — Basic header values below 8 characters
+are not redacted) but arbitrary content is not fully sanitized. Local
+read tools cannot
 leave the machine; network egress is a side effect. Opting in accepts
 this risk; the policy addendum then instructs the advisor to prefer
 known documentation domains and to never place file contents or secrets
