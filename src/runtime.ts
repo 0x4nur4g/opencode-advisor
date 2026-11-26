@@ -1121,6 +1121,8 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
       const modelRef = advisor.model ?? this.options.defaultModel
       // Bound both RPCs so a hung host can't pin the queue's processing flag
       // forever. On timeout, leave ready=false so a later review retries.
+      // `session.create` is get-or-create on persisted hosts, so always verify
+      // and sync the session's model against current config.
       const created = await boundedCall(
         this.ctx.session.create({
           id,
@@ -1134,28 +1136,20 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         this.rpcTimeoutMs,
         this.abortSignal,
       )
-      if (created !== undefined) {
-        ready = true
-      } else {
-        // Create failed or timed out — distinguish "already exists" from a
-        // real failure. Only a confirmed existing session is acceptable;
-        // otherwise leave ready=false so a later review can retry.
-        // Sessions are persisted in SQLite, so re-bind the model if config changed.
-        const existing = await boundedCall(
-          this.ctx.session.get({ sessionID: id }) as Promise<unknown>,
+      const session = created ?? await boundedCall(
+        this.ctx.session.get({ sessionID: id }) as Promise<unknown>,
+        this.rpcTimeoutMs,
+        this.abortSignal,
+      )
+      if (session) {
+        ready = await syncAdvisorSessionModel(
+          this.ctx,
+          id,
+          session,
+          modelRef,
           this.rpcTimeoutMs,
           this.abortSignal,
         )
-        if (existing) {
-          ready = await syncAdvisorSessionModel(
-            this.ctx,
-            id,
-            existing,
-            modelRef,
-            this.rpcTimeoutMs,
-            this.abortSignal,
-          )
-        }
       }
 
       if (ready) {
