@@ -49,6 +49,7 @@ export interface RuntimePluginContext extends PluginContext {
     generate: (input: GenerateInput) => Promise<{ text: string; [key: string]: unknown }>
     synthetic: (input: SyntheticInput) => Promise<void>
     interrupt: (input: { sessionID: string }) => Promise<{ interrupted?: boolean } | void>
+    switchModel?: (input: { sessionID: string; model: { id: string; providerID: string; variant?: string } }) => Promise<unknown>
   }
   event: {
     subscribe: () => AsyncIterable<{ type: string; [key: string]: unknown }>

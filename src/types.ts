@@ -93,6 +93,8 @@ export interface SessionApiLite {
     delivery?: "steer" | "queue"
     resume?: boolean
   }): Promise<unknown>
+  /** Re-bind a persisted session's model when config changes across restarts. */
+  switchModel?(input: { sessionID: string; model: { id: string; providerID: string; variant?: string } }): Promise<unknown>
   /** Interrupt a running session's execution. Resolves `{ interrupted }` on
    *  hosts that report the outcome (true = preempted, false = idle no-op
    *  race); nothing is assumed about the return value. */

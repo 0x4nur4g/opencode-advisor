@@ -1140,12 +1140,22 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         // Create failed or timed out — distinguish "already exists" from a
         // real failure. Only a confirmed existing session is acceptable;
         // otherwise leave ready=false so a later review can retry.
+        // Sessions are persisted in SQLite, so re-bind the model if config changed.
         const existing = await boundedCall(
           this.ctx.session.get({ sessionID: id }) as Promise<unknown>,
           this.rpcTimeoutMs,
           this.abortSignal,
         )
-        if (existing) ready = true
+        if (existing) {
+          ready = await syncAdvisorSessionModel(
+            this.ctx,
+            id,
+            existing,
+            modelRef,
+            this.rpcTimeoutMs,
+            this.abortSignal,
+          )
+        }
       }
 
       if (ready) {
@@ -1679,4 +1689,34 @@ function recordNonAdviseOutcome(
     return
   }
   recordTransientOutcome(advisorName, outcome, health, metrics)
+}
+
+async function syncAdvisorSessionModel(
+  ctx: RuntimePluginContext,
+  sessionID: string,
+  existing: unknown,
+  modelRef: { providerID: string; modelID: string; variant?: string } | undefined,
+  rpcTimeoutMs: number,
+  abortSignal: AbortSignal | null,
+): Promise<boolean> {
+  if (!modelRef) return true
+  const m = (existing as { model?: { providerID?: string; id?: string; variant?: string } }).model
+  const matches = m?.providerID === modelRef.providerID && m?.id === modelRef.modelID && m?.variant === modelRef.variant
+  if (matches) return true
+  const switchModel = ctx.session.switchModel
+  if (typeof switchModel !== "function") return true
+  const switched = await boundedCall(
+    (
+      switchModel.call(ctx.session, {
+        sessionID,
+        model: { id: modelRef.modelID, providerID: modelRef.providerID, variant: modelRef.variant },
+      }) as Promise<unknown>
+    ).then(
+      () => true,
+      () => false,
+    ),
+    rpcTimeoutMs,
+    abortSignal,
+  )
+  return switched === true
 }
