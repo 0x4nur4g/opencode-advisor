@@ -7,3 +7,4 @@ dist/
 service.json
 .DS_Store
 /AGENTS.md
+.worktrees/

@@ -6,7 +6,8 @@ import type { StepBuffer, ReviewUpdate } from "./transcript.js"
 import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
 import { createEmissionState, checkEmission, commitEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
 import type { EmissionState, EmittedNote, AcceptedNote } from "./emission.js"
-import { runReview } from "./review.js"
+import { runReviewStructured } from "./review.js"
+import type { ReviewOutcome } from "./review.js"
 import { buildReviewerPrompt, BASE_POLICY } from "./prompt.js"
 import { discoverWatchdog } from "./guidance.js"
 // ── Constants ──
@@ -849,7 +850,7 @@ export class AdvisorRuntime {
         }
 
         const startTime = performance.now()
-        const response = await runReview(
+        const outcome = await runReviewStructured(
           this.ctx,
           this.options,
           advisor,
@@ -862,19 +863,12 @@ export class AdvisorRuntime {
 
         if (metrics) recordLatency(metrics, latency)
 
-        if (!response) {
-          if (metrics) recordSilence(metrics)
-          if (health) recordSuccess(health)
+        if (outcome.kind !== "advise") {
+          recordNonAdviseOutcome(advisor.name, outcome, health, metrics)
           return null
         }
 
-        if (response.action !== "advise") {
-          if (metrics) recordSilence(metrics)
-          if (health) recordSuccess(health)
-          return null
-        }
-
-        const result = checkEmission(rt.emission, advisor.name, response.severity, response.note, response.evidence, batchSeen)
+        const result = checkEmission(rt.emission, advisor.name, outcome.severity, outcome.note, outcome.evidence, batchSeen)
         if (!result) {
           if (metrics) recordSuppressed(metrics)
           if (health) recordSuccess(health)
@@ -911,6 +905,10 @@ export class AdvisorRuntime {
         }
       }
     }
+
+    // Emit health notices on transition to quota_exhausted or halted even
+    // when no advisory notes were accepted in this batch.
+    await this.emitHealthNoticesIfNeeded(batch.sessionID)
 
     if (accepted.length === 0) return
 
@@ -1029,9 +1027,6 @@ export class AdvisorRuntime {
     while (rt.syntheticLedger.length > MAX_SYNTHETIC_LEDGER) {
       rt.syntheticLedger.shift()
     }
-
-    // Emit health notice on transition to quota_exhausted or halted
-    this.emitHealthNoticesIfNeeded(batch.sessionID)
   }
 
   // ── Sync backlog drain ───
@@ -1633,4 +1628,55 @@ export function shouldDropBacklog(health: AdvisorHealth): boolean {
 
 export function shouldHalt(health: AdvisorHealth): boolean {
   return health.consecutiveDropCycles >= 3
+}
+
+function recordTransientOutcome(
+  advisorName: string,
+  outcome: Extract<ReviewOutcome, { kind: "timeout" | "transient" | "context_overflow" }>,
+  health: AdvisorHealth | undefined,
+  metrics: AdvisorMetrics | undefined,
+): void {
+  if (outcome.kind === "timeout" && metrics) recordTimeout(metrics)
+  if (metrics) recordRetry(metrics)
+  if (health) {
+    recordTransientFailure(health)
+    if (shouldDropBacklog(health)) {
+      recordDropCycle(health)
+      if (shouldHalt(health) && metrics) recordHalt(metrics)
+    }
+  }
+  const detail = outcome.kind === "transient" ? `: ${outcome.error}` : ""
+  console.warn(`[opencode.advisors] Advisor "${advisorName}" review failed (${outcome.kind})${detail}`)
+}
+
+function recordNonAdviseOutcome(
+  advisorName: string,
+  outcome: Exclude<ReviewOutcome, { kind: "advise" }>,
+  health: AdvisorHealth | undefined,
+  metrics: AdvisorMetrics | undefined,
+): void {
+  if (outcome.kind === "aborted") return
+  if (outcome.kind === "silence") {
+    if (metrics) recordSilence(metrics)
+    if (health) recordSuccess(health)
+    return
+  }
+  if (outcome.kind === "malformed") {
+    if (metrics) recordMalformed(metrics)
+    console.warn(`[opencode.advisors] Advisor "${advisorName}" returned malformed output: ${outcome.reason}`)
+    return
+  }
+  if (outcome.kind === "quota") {
+    if (metrics) recordPause(metrics)
+    if (health) recordQuotaExhausted(health)
+    console.warn(`[opencode.advisors] Advisor "${advisorName}" paused: quota/rate limit`)
+    return
+  }
+  if (outcome.kind === "permanent") {
+    if (metrics) recordHalt(metrics)
+    if (health) recordPermanentFailure(health)
+    console.warn(`[opencode.advisors] Advisor "${advisorName}" halted: ${outcome.error}`)
+    return
+  }
+  recordTransientOutcome(advisorName, outcome, health, metrics)
 }

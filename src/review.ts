@@ -158,7 +158,7 @@ export function parseResponse(text: string): AdvisorResponse | null {
 const TRANSIENT_PATTERNS = /timeout|timed.?out|econnrefused|econnreset|etimedout|enotfound|dns|network|socket|tls|connection|disconnect|unavailable|busy|overloaded|capacity|temporary|retry|5\d{2}/i
 const QUOTA_PATTERNS = /quota|rate.?limit|insufficient.*(?:balance|quota|credit)|exceeded.*(?:quota|limit|rate)|429|too many requests|billing|payment/i
 const OVERFLOW_PATTERNS = /context.*(?:length|overflow|too.?long|exceed|limit|window)|token.*(?:limit|exceed|overflow)|input.*(?:too.?long|exceed|limit)|max.*(?:context|token|input)/i
-const PERMANENT_PATTERNS = /invalid.*model|unsupported.*(?:model|request|provider)|not.?found.*model|no.?such.*model|model.*not.*(?:found|available|supported)|400|bad request|authentication|unauthorized|forbidden|403|401|permission|access denied/i
+const PERMANENT_PATTERNS = /invalid.*model|unsupported.*(?:model|request|provider)|not.?found.*model|no.?such.*model|model.*not.*(?:found|available|supported)|model\s+unavailable|provider.*not.*(?:found|connected|configured|available)|400|bad request|authentication|unauthorized|forbidden|403|401|permission|access denied/i
 
 export function classifyError(err: unknown): ReviewOutcome {
   const message = err instanceof Error ? err.message : String(err ?? "")
