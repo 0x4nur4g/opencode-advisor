@@ -150,13 +150,17 @@ The backup `opencode.json.bak` was critical for diagnosing this incident - it sh
 cp ~/.config/opencode/opencode.json ~/.config/opencode/opencode.json.bak
 ```
 
-### 10. Test in a clean directory
+### 10. Isolate XDG directories and delete probe sessions
 
-Stale session state in `~/.local/share/opencode/storage/` can mask or cause issues. When smoke-testing the plugin live, start opencode v2 in a fresh directory:
+OpenCode shares a single session database (`~/.local/share/opencode/opencode.db`) across all directories, and the OpenCode mobile app lists sessions regardless of directory. Creating a new `/tmp/...` directory is **not** sufficient isolation: any `opencode` command run without isolated XDG paths writes into the main database.
+
+When running live smoke checks or probes:
+
 ```bash
-mkdir -p /tmp/advisors-smoke && cd /tmp/advisors-smoke && opencode2
+bun run probe   # isolated XDG + ephemeral ports + automatic session/dir cleanup
 ```
-This avoids picking up session state from other projects.
+
+If running a manual `opencode serve` probe, always set isolated `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, and `OPENCODE_CONFIG` (and `env -u XDG_RUNTIME_DIR`) inside a disposable directory, and delete created sessions via `DELETE /api/session/<id>` (or `opencode session delete <id>`) in a `finally` / `trap` block so failures never leave sessions behind.
 
 ---
 
@@ -183,10 +187,8 @@ bun -e 'import("./index.ts").then(m => {
   console.log("ok", p.id);
 })'
 
-# 5. Load live through the V2 plugins configuration (README install path)
-cd /tmp && opencode2
-# In chat: /api/plugin  ->  should list opencode.advisors
-# Send a message ->  should respond, no "Failed to drain" in log
+# 5. Isolated live probe (never targets the shared service or default DB)
+bun run probe
 ```
 
 If any step fails, **do not** create a legacy file-plugin shim. Fix the failure first.

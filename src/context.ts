@@ -19,6 +19,8 @@ export interface SessionHookEvent {
 
 export interface SessionCreateInput {
   id?: string
+  parentID?: string
+  title?: string
   agent?: string
   model?: { id: string; providerID: string; variant?: string }
   location?: { directory: string; workspaceID?: string }
@@ -46,6 +48,7 @@ export interface RuntimePluginContext extends PluginContext {
     hook: (name: "context", callback: (event: SessionHookEvent) => void | Promise<void>) => Promise<{ dispose: () => Promise<void> }>
     create: (input?: SessionCreateInput) => Promise<{ id: string; [key: string]: unknown }>
     get: (input: { sessionID: string }) => Promise<unknown>
+    remove?: (input: { sessionID: string }) => Promise<unknown>
     generate: (input: GenerateInput) => Promise<{ text: string; [key: string]: unknown }>
     synthetic: (input: SyntheticInput) => Promise<void>
     interrupt: (input: { sessionID: string }) => Promise<{ interrupted?: boolean } | void>

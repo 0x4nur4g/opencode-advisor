@@ -311,7 +311,7 @@ A cross-provider advisor means your transcript data reaches another provider. Re
 
 ## Known Limitation
 
-Advisor sessions are created as root sessions because the exposed V2 plugin `create` omits `parentID` and `title`. Deterministic session IDs prevent unbounded duplication. Upstream child-session support is the intended fix.
+Advisor sessions pass `parentID` (linking them as child sessions of the owning primary session) and `title` (`Advisor: <name>`) when creating sessions, and clean up unshared advisor sessions via `ctx.session.remove` when a primary session is deleted. On older hosts that ignore `parentID`/`title` or omit `ctx.session.remove`, advisor sessions fall back to deterministic root sessions (`ses_advisor_*`) to avoid unbounded duplication.
 
 ## License
 

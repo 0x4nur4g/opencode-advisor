@@ -204,6 +204,7 @@ export class AdvisorRuntime {
   private options: ParsedOptions
   private primaries = new Map<string, PrimaryRuntime>()
   private advisorSessions = new Set<string>()
+  private advisorOwners = new Map<string, string>()
   private eventIterator: AsyncIterator<unknown> | null = null
   private stopped = false
   private abortSignal: AbortSignal | null = null
@@ -456,7 +457,7 @@ export class AdvisorRuntime {
         this.onHistoryRewrite(rt)
         break
       case "session.deleted":
-        this.primaries.delete(sessionID)
+        this.onPrimaryDeleted(sessionID)
         break
       case "session.status": {
         // Track status transitions
@@ -1123,19 +1124,47 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
       // forever. On timeout, leave ready=false so a later review retries.
       // `session.create` is get-or-create on persisted hosts, so always verify
       // and sync the session's model against current config.
-      const created = await boundedCall(
-        this.ctx.session.create({
-          id,
-          agent: advisorAgentID(advisor.slug),
-          // Bind the advisor's resolved model explicitly: hosts resolve a
-          // session's run model as session.model ?? config default, so without
-          // this the advisor session would inherit the primary/default model.
-          model: modelRef === undefined ? undefined : { id: modelRef.modelID, providerID: modelRef.providerID, variant: modelRef.variant },
-          location: { directory: rt.sessionDir },
+      const modelInput = modelRef === undefined
+        ? undefined
+        : { id: modelRef.modelID, providerID: modelRef.providerID, variant: modelRef.variant }
+      const title = `Advisor: ${advisor.name}`
+      let parentMissing = false
+      const createdWithParent = await boundedCall(
+        Promise.resolve().then(() =>
+          this.ctx.session.create({
+            id,
+            parentID: rt.sessionID,
+            title,
+            agent: advisorAgentID(advisor.slug),
+            // Bind the advisor's resolved model explicitly: hosts resolve a
+            // session's run model as session.model ?? config default, so without
+            // this the advisor session would inherit the primary/default model.
+            model: modelInput,
+            location: { directory: rt.sessionDir },
+          }),
+        ).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.includes(rt.sessionID) || msg.includes("parentID")) parentMissing = true
+          return undefined
         }) as Promise<unknown>,
         this.rpcTimeoutMs,
         this.abortSignal,
       )
+      const created = createdWithParent !== undefined
+        ? createdWithParent
+        : parentMissing
+          ? await boundedCall(
+              this.ctx.session.create({
+                id,
+                title,
+                agent: advisorAgentID(advisor.slug),
+                model: modelInput,
+                location: { directory: rt.sessionDir },
+              }) as Promise<unknown>,
+              this.rpcTimeoutMs,
+              this.abortSignal,
+            )
+          : undefined
       const session = created ?? await boundedCall(
         this.ctx.session.get({ sessionID: id }) as Promise<unknown>,
         this.rpcTimeoutMs,
@@ -1154,6 +1183,9 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
 
       if (ready) {
         rt.advisorSessionIDs.set(advisor.slug, id)
+        if (!this.advisorOwners.has(id)) {
+          this.advisorOwners.set(id, rt.sessionID)
+        }
       } else {
         allReady = false
         // Remove from advisorSessions set if creation failed — don't block self-review filtering
@@ -1165,6 +1197,49 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
     // otherwise leave false so the next review attempts creation again.
     if (allReady) rt.advisorSessionsCreated = true
     return rt.advisorSessionIDs
+  }
+
+  // ── Primary deletion & advisor session cleanup ──
+
+  private onPrimaryDeleted(sessionID: string): void {
+    const deleted = this.primaries.get(sessionID)
+    this.primaries.delete(sessionID)
+    if (!deleted) return
+
+    for (const [slug, advID] of deleted.advisorSessionIDs) {
+      const wasOwner = this.advisorOwners.get(advID) === sessionID
+      let shared = false
+      for (const other of this.primaries.values()) {
+        if (other.advisorSessionIDs.get(slug) === advID) {
+          shared = true
+          if (wasOwner) {
+            // The deleted primary was the child session's parent, so the host
+            // cascade-deletes `advID`; clear the cached binding so surviving
+            // primaries recreate and re-attach cleanly on their next review.
+            other.advisorSessionIDs.delete(slug)
+            other.advisorSessionsCreated = false
+          }
+        }
+      }
+      if (wasOwner) {
+        this.advisorOwners.delete(advID)
+        this.advisorSessions.delete(advID)
+      }
+      if (!shared) {
+        this.advisorSessions.delete(advID)
+        this.advisorOwners.delete(advID)
+        void this.removeAdvisorSession(advID)
+      }
+    }
+  }
+
+  private async removeAdvisorSession(sessionID: string): Promise<void> {
+    if (typeof this.ctx.session.remove !== "function") return
+    await boundedCall(
+      Promise.resolve().then(() => this.ctx.session.remove!({ sessionID })).catch(() => undefined),
+      this.rpcTimeoutMs,
+      this.abortSignal,
+    )
   }
 
   // ── Primary runtime lookup ──
@@ -1220,6 +1295,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
   async dispose(): Promise<void> {
     this.primaries.clear()
     this.advisorSessions.clear()
+    this.advisorOwners.clear()
     this.advisorHealth.clear()
     this.advisorMetrics.clear()
     // Drain waiters

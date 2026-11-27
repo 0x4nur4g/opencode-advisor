@@ -43,43 +43,23 @@ but cannot be implemented until the OpenCode V2 plugin API is extended.
 
 | Capability | Gate | Proposal |
 |---|---|---|
-| Child session lifecycle | `session.create` omits `parentID` | UPSTREAM section 1 |
-| Session cleanup | no `session.remove` in plugin API | UPSTREAM section 1 |
+| Child session lifecycle | `session.create` accepts `parentID` and `title` (v2.4.2+) | Wired in `src/runtime.ts`; falls back gracefully on legacy hosts |
+| Session cleanup | `session.remove` available (v2.4.2+) | Wired on `session.deleted` when no surviving primary shares the advisor session |
 | Exact generation usage | `generate` returns text only | UPSTREAM section 2 |
 | Generation cost attribution | no cost in generate result | UPSTREAM section 2 |
 | Hook name stability | `request` vs `context` divergence | UPSTREAM section 4 |
 
 ---
 
-## Root-Session Limitation
+## Child-Session Lifecycle
 
-The most significant architectural limitation of the current plugin API
-is the absence of child session support.
+The plugin passes `parentID` (the owning primary `sessionID`) and `title` (`Advisor: <name>`) to `ctx.session.create` so advisor sessions attach as child sessions rather than cluttering root session lists, and calls `ctx.session.remove` when a primary session is deleted (if no surviving primary in the same directory shares that advisor session).
 
-### What this means
+### Legacy host fallback
 
-- Advisor sessions are created as **root sessions** with deterministic IDs
-- They appear in the session list alongside user sessions
-- They cannot be cleaned up on plugin dispose (no `session.remove`)
-- They cannot be titled or labeled as advisor sessions
-- They cannot be linked to their parent primary session
-
-### Why deterministic IDs help
-
-The plugin uses SHA256-based deterministic IDs:
-```
-ses_advisor_<sha256(directory + workspaceID + pluginID + slug).slice(0, 32)>
-```
-
-This prevents unbounded duplication - the same project+persona always
-reuses the same session. Without this, every plugin reload would create
-a new root session.
-
-### What's needed
-
-Exposing `parentID` in `ctx.session.create` and adding `ctx.session.remove`
-would let advisor sessions be children of the primary session, visible
-only in context, and cleanly removable. This is the #1 upstream request.
+On older OpenCode builds where `ctx.session.create` rejects or ignores `parentID`/`title`, or `ctx.session.remove` is absent:
+- The plugin falls back to creating root sessions with SHA256-based deterministic IDs (`ses_advisor_<sha256(directory + workspaceID + pluginID + slug).slice(0, 32)>`) so reloads do not create unbounded duplicates.
+- When `parentID` IS supported, deleting the primary session cascades to its child advisor sessions automatically.
 
 ---
 

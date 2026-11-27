@@ -754,69 +754,71 @@ describe("AdvisorRuntime watchdog per-project isolation", () => {
   it("caches watchdog guidance per primary project root, not globally", async () => {
     const projectA = await mkdtemp(join(tmpdir(), "adv-wd-a-"))
     const projectB = await mkdtemp(join(tmpdir(), "adv-wd-b-"))
-    await writeFile(join(projectA, "WATCHDOG.md"), "# Watchdog A\nproject-a-guidance")
-    await writeFile(join(projectB, "WATCHDOG.md"), "# Watchdog B\nproject-b-guidance")
+    try {
+      await writeFile(join(projectA, "WATCHDOG.md"), "# Watchdog A\nproject-a-guidance")
+      await writeFile(join(projectB, "WATCHDOG.md"), "# Watchdog B\nproject-b-guidance")
 
-    const generateCalls: { sessionID: string; prompt: string }[] = []
-    const locations = new Map<string, string>([
-      ["ses_wd_a", projectA],
-      ["ses_wd_b", projectB],
-    ])
-    const c = mockCtx({
-      session: {
-        hook: async () => ({ dispose: async () => {} }),
-        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
-        get: async (input: { sessionID: string }) => ({ location: { directory: locations.get(input.sessionID) ?? projectA } }),
-        generate: async (input: { sessionID: string; prompt: string }) => {
-          generateCalls.push(input)
-          return { text: '{"action":"silence"}' }
+      const generateCalls: { sessionID: string; prompt: string }[] = []
+      const locations = new Map<string, string>([
+        ["ses_wd_a", projectA],
+        ["ses_wd_b", projectB],
+      ])
+      const c = mockCtx({
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+          get: async (input: { sessionID: string }) => ({ location: { directory: locations.get(input.sessionID) ?? projectA } }),
+          generate: async (input: { sessionID: string; prompt: string }) => {
+            generateCalls.push(input)
+            return { text: '{"action":"silence"}' }
+          },
+          synthetic: async () => {},
+          prompt: async () => ({}),
+          command: async () => ({}),
+          interrupt: async () => {},
         },
-        synthetic: async () => {},
-        prompt: async () => ({}),
-        command: async () => ({}),
-        interrupt: async () => {},
-      },
-    } as any)
-    const opts = parseOptions({
-      enabled: true,
-      defaultModel: "anthropic/claude-sonnet-4-5#medium",
-      advisors: [{ name: "Skeptic" }],
-    })
-    const runtime = new AdvisorRuntime(c, opts)
-
-    for (const sid of ["ses_wd_a", "ses_wd_b"]) {
-      await runtime.onContext({
-        sessionID: sid,
-        agent: "default",
-        model: { id: "claude", providerID: "anthropic" },
-        system: [],
-        messages: [{ id: "m0", role: "user", content: "init" }],
-        tools: {},
+      } as any)
+      const opts = parseOptions({
+        enabled: true,
+        defaultModel: "anthropic/claude-sonnet-4-5#medium",
+        advisors: [{ name: "Skeptic" }],
       })
+      const runtime = new AdvisorRuntime(c, opts)
+
+      for (const sid of ["ses_wd_a", "ses_wd_b"]) {
+        await runtime.onContext({
+          sessionID: sid,
+          agent: "default",
+          model: { id: "claude", providerID: "anthropic" },
+          system: [],
+          messages: [{ id: "m0", role: "user", content: "init" }],
+          tools: {},
+        })
+      }
+
+      async function* streamFor(sessionID: string, msgID: string) {
+        yield { type: "session.execution.started", sessionID }
+        yield { type: "session.step.started", sessionID, assistantMessageID: msgID }
+        yield { type: "session.text.ended", sessionID, assistantMessageID: msgID, text: "work" }
+        yield { type: "session.step.ended", sessionID, assistantMessageID: msgID }
+      }
+
+      await runtime.consumeEvents(streamFor("ses_wd_a", "a1"))
+      await new Promise((r) => setTimeout(r, 20))
+      await runtime.consumeEvents(streamFor("ses_wd_b", "b1"))
+      await new Promise((r) => setTimeout(r, 20))
+
+      expect(generateCalls.length).toBe(2)
+      const promptA = generateCalls[0].prompt
+      const promptB = generateCalls[1].prompt
+      expect(promptA).toContain("project-a-guidance")
+      expect(promptA).not.toContain("project-b-guidance")
+      expect(promptB).toContain("project-b-guidance")
+      expect(promptB).not.toContain("project-a-guidance")
+    } finally {
+      await rm(projectA, { recursive: true, force: true })
+      await rm(projectB, { recursive: true, force: true })
     }
-
-    async function* streamFor(sessionID: string, msgID: string) {
-      yield { type: "session.execution.started", sessionID }
-      yield { type: "session.step.started", sessionID, assistantMessageID: msgID }
-      yield { type: "session.text.ended", sessionID, assistantMessageID: msgID, text: "work" }
-      yield { type: "session.step.ended", sessionID, assistantMessageID: msgID }
-    }
-
-    await runtime.consumeEvents(streamFor("ses_wd_a", "a1"))
-    await new Promise((r) => setTimeout(r, 20))
-    await runtime.consumeEvents(streamFor("ses_wd_b", "b1"))
-    await new Promise((r) => setTimeout(r, 20))
-
-    expect(generateCalls.length).toBe(2)
-    const promptA = generateCalls[0].prompt
-    const promptB = generateCalls[1].prompt
-    expect(promptA).toContain("project-a-guidance")
-    expect(promptA).not.toContain("project-b-guidance")
-    expect(promptB).toContain("project-b-guidance")
-    expect(promptB).not.toContain("project-a-guidance")
-
-    await rm(projectA, { recursive: true, force: true })
-    await rm(projectB, { recursive: true, force: true })
   })
 })
 

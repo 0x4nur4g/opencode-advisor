@@ -4,13 +4,15 @@ Implementation-ready proposals for OpenCode V2 plugin API improvements
 needed for full advisor functionality. Each proposal includes the current
 gap, the concrete API change, and the impact on the advisor plugin.
 
-Status: **mixed** — section 3 shipped; sections 1, 2, 4 proposed.
+Status: **mixed** — sections 1 and 3 shipped (v2.4.2+ / v2.0.x); sections 2 and 4 proposed.
 
 ---
 
-## 1. Child Session Lifecycle
+## 1. Child Session Lifecycle — Shipped (v2.4.2+)
 
-**Current gap:** Plugin context `session.create` omits `parentID` and `title`.
+**Shipped reality:** `ctx.session.create` now accepts `parentID` and `title`, and `ctx.session.remove` is exposed on the plugin session context (verified on `opencode v2.4.2`). `src/runtime.ts` passes `parentID` + `title` (with legacy fallback) and calls `ctx.session.remove` on `session.deleted`.
+
+**Historical gap (v2.0.x):** Plugin context `session.create` omitted `parentID` and `title`.
 Advisor sessions are created as root sessions, cluttering the session list
 and preventing cleanup. Internal V2 session service already supports
 `parentID`, `title`, remove, list, message, and context.

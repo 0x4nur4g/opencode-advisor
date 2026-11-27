@@ -21,6 +21,7 @@
   "scripts": {
     "bundle": "bun build src/index.ts --outdir dist --target node --format esm",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "probe": "bun run scripts/live-probe.ts"
   }
 }

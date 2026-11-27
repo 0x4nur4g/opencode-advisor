@@ -83,6 +83,7 @@ export interface SessionApiLite {
   hook(name: string, callback: (event: unknown) => void | Promise<void>): Promise<TransformRegistrationLite>
   create(input?: unknown): Promise<{ id: string; [key: string]: unknown }>
   get(input: { sessionID: string }): Promise<unknown>
+  remove?(input: { sessionID: string }): Promise<unknown>
   generate(input: { sessionID: string; prompt: string }): Promise<{ text: string; [key: string]: unknown }>
   synthetic(input: {
     sessionID: string
