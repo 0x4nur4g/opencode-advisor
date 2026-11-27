@@ -565,9 +565,12 @@ export class AdvisorRuntime {
     if (!hasContent) return
 
     // After stream disconnect/history rewrite, next review is labeled resync.
+    // Tool-only steps with no assistant prose are intermediate mid-turn steps
+    // even if emission.status has not yet observed execution.started.
+    const toolOnlyStep = buffer.tools.size > 0 && buffer.text.length === 0
     const state: ReviewUpdate["state"] = rt.desynced
       ? "resync"
-      : rt.emission.status === "running"
+      : rt.emission.status === "running" || toolOnlyStep
         ? "in-progress"
         : "terminal"
     if (rt.desynced) rt.desynced = false
