@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
 import type { RuntimePluginContext, Severity } from "./context.js"
+import { resolveSessionlessTextGenerator } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
-import { deterministicSessionID, advisorAgentID } from "./options.js"
+import { deterministicSessionID, advisorAgentID, parseModelRef } from "./options.js"
+import type { GenerateTextModelInput } from "./types.js"
 import type { StepBuffer, ReviewUpdate } from "./transcript.js"
 import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
 import { createEmissionState, checkEmission, commitEmission, buildAdvisoryBody, buildAdvisoryDescription, buildAdvisoryMetadata, decideDelivery, resetEmissionState, priorNotesForAdvisor } from "./emission.js"
@@ -805,7 +807,8 @@ export class AdvisorRuntime {
       }
     }
 
-    const sessionIDs = await this.getOrCreateAdvisorSessions(rt)
+    const sessionless = this.isSessionless()
+    const sessionIDs = sessionless ? undefined : await this.getOrCreateAdvisorSessions(rt)
     const signal = this.abortSignal
 
     // Dedupe keys accepted earlier in this same batch (uncommitted): reject
@@ -813,15 +816,24 @@ export class AdvisorRuntime {
     const batchSeen = new Set<string>()
 
     const runAdvisor = async (advisor: ParsedAdvisor): Promise<AcceptedNote | null> => {
-      const sessionID = sessionIDs.get(advisor.slug)
-      if (!sessionID) return null
+      const sessionID = sessionIDs?.get(advisor.slug)
+      if (!sessionless && !sessionID) return null
 
       // No generation without a fixed model. followPrimary is deferred.
-      const effectiveModel = advisor.model
+      const modelRef = advisor.model
         ?? this.options.defaultModel
         ?? undefined
-      if (!effectiveModel || advisor.followPrimary) {
+      if (!modelRef || advisor.followPrimary) {
         return null
+      }
+      let modelInput: GenerateTextModelInput | undefined
+      if (sessionless) {
+        const rawRef = `${modelRef.providerID}/${modelRef.modelID}${modelRef.variant ? `#${modelRef.variant}` : ""}`
+        const parsed = parseModelRef(rawRef)
+        if (!parsed) return null
+        modelInput = parsed.variant
+          ? { id: parsed.modelID, providerID: parsed.providerID, variant: parsed.variant }
+          : { id: parsed.modelID, providerID: parsed.providerID }
       }
 
       const health = this.advisorHealth.get(advisor.slug)
@@ -854,15 +866,26 @@ export class AdvisorRuntime {
         }
 
         const startTime = performance.now()
-        const outcome = await runReviewStructured(
-          this.ctx,
-          this.options,
-          advisor,
-          sessionID,
-          prompt,
-          this.options.review.timeoutMs,
-          signal ?? undefined,
-        )
+        const outcome = sessionless
+          ? await runReviewStructured(
+              this.ctx,
+              this.options,
+              advisor,
+              undefined,
+              prompt,
+              this.options.review.timeoutMs,
+              signal ?? undefined,
+              modelInput,
+            )
+          : await runReviewStructured(
+              this.ctx,
+              this.options,
+              advisor,
+              sessionID!,
+              prompt,
+              this.options.review.timeoutMs,
+              signal ?? undefined,
+            )
         const latency = performance.now() - startTime
 
         if (metrics) recordLatency(metrics, latency)
@@ -1103,6 +1126,8 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
 
   private async getOrCreateAdvisorSessions(rt: PrimaryRuntime): Promise<Map<string, string>> {
     if (rt.advisorSessionsCreated) return rt.advisorSessionIDs
+    const createSession = this.ctx.session.create
+    if (typeof createSession !== "function") return rt.advisorSessionIDs
 
     let allReady = true
     for (const advisor of this.options.advisors) {
@@ -1134,7 +1159,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
       let parentMissing = false
       const createdWithParent = await boundedCall(
         Promise.resolve().then(() =>
-          this.ctx.session.create({
+          createSession.call(this.ctx.session, {
             id,
             parentID: rt.sessionID,
             title,
@@ -1157,7 +1182,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
         ? createdWithParent
         : parentMissing
           ? await boundedCall(
-              this.ctx.session.create({
+              createSession.call(this.ctx.session, {
                 id,
                 title,
                 agent: advisorAgentID(advisor.slug),
@@ -1313,10 +1338,11 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
   getStatus(sessionID?: string): unknown {
     if (sessionID) {
       const rt = this.primaries.get(sessionID)
-      if (!rt) return { status: "no-session" }
+      if (!rt) return { status: "no-session", reviewMode: this.isSessionless() ? "sessionless" : "session" }
       return {
         sessionID,
         status: rt.emission.status,
+        reviewMode: this.isSessionless() ? "sessionless" : "session",
         terminalAnswer: rt.emission.terminalAnswer,
         pending: rt.pending.length,
         desynced: rt.desynced,
@@ -1340,6 +1366,7 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
       }
     }
     return {
+      reviewMode: this.isSessionless() ? "sessionless" : "session",
       primaries: Array.from(this.primaries.keys()),
       globalSemaphore: {
         running: this.globalSemaphore.running,
@@ -1408,6 +1435,10 @@ Advisor "${advisor.name}" is ${health.state === "quota_exhausted" ? "paused due 
    */
   isHardInterruptSupported(): boolean {
     return true
+  }
+
+  private isSessionless(): boolean {
+    return resolveSessionlessTextGenerator(this.ctx) !== undefined
   }
 }
 

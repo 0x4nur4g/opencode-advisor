@@ -1,4 +1,11 @@
-import type { PluginContext, ModelV2Info, ProviderV2Info, ModelRef } from "./types.js"
+import type {
+  PluginContext,
+  ModelV2Info,
+  ProviderV2Info,
+  ModelRef,
+  GenerateTextInput,
+  GenerateTextOptions,
+} from "./types.js"
 
 export type Severity = "nit" | "concern" | "blocker"
 
@@ -41,15 +48,36 @@ export interface GenerateInput {
   prompt: string
 }
 
+export type SessionlessTextGenerator = (
+  input: GenerateTextInput,
+  options?: GenerateTextOptions,
+) => Promise<{ text: string }>
+
+export function resolveSessionlessTextGenerator(
+  raw: Pick<PluginContext, "experimental" | "generate">,
+): SessionlessTextGenerator | undefined {
+  const experimentalGenerate = raw.experimental?.generate
+  if (typeof experimentalGenerate?.text === "function") {
+    return (input, options) => experimentalGenerate.text!(input, options)
+  }
+  const legacyGenerate = raw.generate
+  if (typeof legacyGenerate?.text === "function") {
+    return (input, options) => legacyGenerate.text!(input, options)
+  }
+  return undefined
+}
+
 // ── RuntimePluginContext — typed beta API adapter ──────────────────────────
 
 export interface RuntimePluginContext extends PluginContext {
+  experimental?: PluginContext["experimental"]
+  generate?: PluginContext["generate"]
   session: {
     hook: (name: "context", callback: (event: SessionHookEvent) => void | Promise<void>) => Promise<{ dispose: () => Promise<void> }>
-    create: (input?: SessionCreateInput) => Promise<{ id: string; [key: string]: unknown }>
+    create?: (input?: SessionCreateInput) => Promise<{ id: string; [key: string]: unknown }>
     get: (input: { sessionID: string }) => Promise<unknown>
     remove?: (input: { sessionID: string }) => Promise<unknown>
-    generate: (input: GenerateInput) => Promise<{ text: string; [key: string]: unknown }>
+    generate?: (input: GenerateInput) => Promise<{ text: string; [key: string]: unknown }>
     synthetic: (input: SyntheticInput) => Promise<void>
     interrupt: (input: { sessionID: string }) => Promise<{ interrupted?: boolean } | void>
     switchModel?: (input: { sessionID: string; model: { id: string; providerID: string; variant?: string } }) => Promise<unknown>
@@ -99,9 +127,9 @@ export interface ResolvedModel {
  * registration behind one adapter, fail compilation on API change, and
  * smoke-test the actual release."
  */
-export function ctx(c: PluginContext): RuntimePluginContext {
+export function ctx(raw: PluginContext): RuntimePluginContext {
   // Runtime shape assertions — fail fast with clear messages
-  const session = (c as unknown as Record<string, unknown>).session
+  const session = (raw as unknown as Record<string, unknown>).session
   if (!session || typeof session !== "object") {
     throw new Error(
       "opencode.advisors: host is missing ctx.session (beta API). " +
@@ -111,19 +139,28 @@ export function ctx(c: PluginContext): RuntimePluginContext {
   }
   const s = session as Record<string, unknown>
   if (typeof s.hook !== "function") throw new Error("opencode.advisors: host is missing ctx.session.hook")
-  if (typeof s.create !== "function") throw new Error("opencode.advisors: host is missing ctx.session.create")
   if (typeof s.get !== "function") throw new Error("opencode.advisors: host is missing ctx.session.get")
-  if (typeof s.generate !== "function") throw new Error("opencode.advisors: host is missing ctx.session.generate")
   if (typeof s.synthetic !== "function") throw new Error("opencode.advisors: host is missing ctx.session.synthetic")
 
-  const event = (c as unknown as Record<string, unknown>).event
+  const event = (raw as unknown as Record<string, unknown>).event
   if (!event || typeof event !== "object") {
     throw new Error("opencode.advisors: host is missing ctx.event (beta API)")
   }
   const ev = event as Record<string, unknown>
   if (typeof ev.subscribe !== "function") throw new Error("opencode.advisors: host is missing ctx.event.subscribe")
 
-  return c as unknown as RuntimePluginContext
+  if (
+    !resolveSessionlessTextGenerator(raw)
+    && (typeof s.create !== "function" || typeof s.generate !== "function")
+  ) {
+    throw new Error(
+      "opencode.advisors: host is missing generation capability; provide " +
+      "ctx.experimental.generate.text (or ctx.generate.text), or both " +
+      "ctx.session.create and ctx.session.generate",
+    )
+  }
+
+  return raw as RuntimePluginContext
 }
 
 /** Read surface for the host catalog snapshot. */

@@ -108,10 +108,15 @@ durable admission, so a lost post never silently suppresses the note. See
 [Attention parity and blocker interruption](#attention-parity-and-blocker-interruption-product-requirement-2026-09-24)
 for the full severity/state matrix and the blocker interrupt flow.
 
-Advisor sessions are created with the advisor's configured model bound
-explicitly at session creation (per-advisor override, else the plugin
-default) — hosts otherwise resolve a session's run model from the
+On legacy hosts, advisor sessions are created with the advisor's configured
+model bound explicitly at session creation (per-advisor override, else the
+plugin default) — hosts otherwise resolve a session's run model from the
 session/config default, which would leak the primary model into advisor runs.
+On OpenCode v2.5.1+, reviews instead use `ctx.experimental.generate.text`:
+they create no advisor sessions or advisor database rows, pass the model and
+variant per call, and forward `AbortSignal` cancellation. Older hosts retain
+the session-backed path. Review context blocks are strictly untrusted data,
+including when the host supplies no separate system message.
 
 The only user-facing controls are two administrative commands:
 
@@ -300,10 +305,10 @@ whole transcript before dispatch). Opt in only if you
 accept that risk. Networked advisors get a policy addendum restricting
 what they may place into queries and URLs.
 
-The passive review path is tool-free. It uses `ctx.session.generate()` with an
-explicit no-tools instruction because advisor agents may still advertise read
-tools. Read-only permissions remain registered for advisor agents, but passive
-reviews do not invoke them.
+The passive review path is tool-free. On OpenCode v2.5.1+ it uses
+`ctx.experimental.generate.text` with per-call model and variant routing.
+Older hosts use `ctx.session.generate()` and bind the model when creating
+advisor sessions. Both paths include a no-tools instruction.
 
 ## Privacy
 
@@ -311,7 +316,11 @@ A cross-provider advisor means your transcript data reaches another provider. Re
 
 ## Known Limitation
 
-Advisor sessions pass `parentID` (linking them as child sessions of the owning primary session) and `title` (`Advisor: <name>`) when creating sessions, and clean up unshared advisor sessions via `ctx.session.remove` when a primary session is deleted. On older hosts that ignore `parentID`/`title` or omit `ctx.session.remove`, advisor sessions fall back to deterministic root sessions (`ses_advisor_*`) to avoid unbounded duplication.
+Hosts without `ctx.experimental.generate.text` or `ctx.generate.text` use the
+legacy session-backed review path. It passes `parentID` and `title` when
+supported and removes unshared sessions on primary deletion. Older hosts may
+show deterministic root sessions (`ses_advisor_*`). Sessionless reviews on
+OpenCode v2.5.1+ create no advisor sessions.
 
 ## License
 

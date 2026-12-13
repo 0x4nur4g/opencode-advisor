@@ -30,6 +30,25 @@ export interface ModelRef {
   variant?: string
 }
 
+export interface GenerateTextModelInput {
+  id: string
+  providerID: string
+  variant?: string
+}
+
+export interface GenerateTextInput {
+  prompt: string
+  model?: GenerateTextModelInput | null
+}
+
+export interface GenerateTextOptions {
+  signal?: AbortSignal
+}
+
+export interface GenerateTextApiLite {
+  text?: (input: GenerateTextInput, options?: GenerateTextOptions) => Promise<{ text: string }>
+}
+
 /** Model record as read from the host catalog snapshot. */
 export interface ModelV2Info {
   id: string
@@ -81,10 +100,10 @@ export interface CommandDraftLite {
 /** Session extension surface (host-injected beta line; typed adapter in context.ts). */
 export interface SessionApiLite {
   hook(name: string, callback: (event: unknown) => void | Promise<void>): Promise<TransformRegistrationLite>
-  create(input?: unknown): Promise<{ id: string; [key: string]: unknown }>
+  create?(input?: unknown): Promise<{ id: string; [key: string]: unknown }>
   get(input: { sessionID: string }): Promise<unknown>
   remove?(input: { sessionID: string }): Promise<unknown>
-  generate(input: { sessionID: string; prompt: string }): Promise<{ text: string; [key: string]: unknown }>
+  generate?(input: { sessionID: string; prompt: string }): Promise<{ text: string; [key: string]: unknown }>
   synthetic(input: {
     sessionID: string
     text: string
@@ -144,4 +163,6 @@ export interface PluginContext {
   readonly session?: SessionApiLite
   /** Host-injected event subscription; presence validated in `ctx()` (context.ts). */
   readonly event?: EventApiLite
+  readonly experimental?: { generate?: GenerateTextApiLite }
+  readonly generate?: GenerateTextApiLite
 }

@@ -4,7 +4,7 @@ Implementation-ready proposals for OpenCode V2 plugin API improvements
 needed for full advisor functionality. Each proposal includes the current
 gap, the concrete API change, and the impact on the advisor plugin.
 
-Status: **mixed** — sections 1 and 3 shipped (v2.4.2+ / v2.0.x); sections 2 and 4 proposed.
+Status: **mixed** — sections 1 and 3 shipped (v2.4.2+ / v2.0.x); section 2 remains proposed for exact usage and cost; section 4 remains proposed.
 
 ---
 
@@ -53,9 +53,10 @@ the plugin context is a host-side change only.
 
 ## 2. Exact Generation Usage and Cost
 
-**Current gap:** `ctx.session.generate()` returns `{ text: string }` only.
-No token usage, cost, or model attribution. The advisor plugin must estimate
-usage from character counts (4 chars/token) and label all numbers as estimates.
+**Current gap:** Both the legacy `ctx.session.generate()` and sessionless
+`ctx.experimental.generate.text()` paths return `{ text: string }` only.
+Neither returns token usage or cost, so the advisor plugin estimates usage from
+character counts (4 chars/token) and labels all numbers as estimates.
 
 **Proposed API:**
 
@@ -79,6 +80,7 @@ interface MoneyUSD {
 }
 
 ctx.session.generate({ sessionID, prompt }): Promise<GenerateResult>
+ctx.experimental.generate.text({ prompt, model }, { signal }): Promise<GenerateResult>
 ```
 
 **Impact on advisor plugin:**
@@ -177,13 +179,13 @@ Update the docs to match the package.
 
 ---
 
-## 5. Root-Session Limitation Summary
+## 5. Legacy Root-Session Limitation Summary
 
 These proposals are ordered by impact on the advisor plugin:
 
 | # | Proposal | Impact | Complexity |
 |---|----------|--------|------------|
-| 1 | Child session lifecycle | High - removes root clutter, enables cleanup | Low (host-side only) |
+| 1 | Child session lifecycle | High on legacy session-backed hosts - removes root clutter, enables cleanup | Low (host-side only) |
 | 2 | Exact generation usage | High - removes estimates, enables cost tracking | Low (widen return type) |
 | 3 | Direct command callbacks | Shipped — status/reset run without an LLM | Low (callback form already available) |
 | 4 | Stable hook naming | Low - cleanup, already works | Low (docs only) |
@@ -205,11 +207,13 @@ These proposals are ordered by impact on the advisor plugin:
   events (one attempt at emission plus at most 3 bounded retries — 4 total
   post attempts — before abandonment) and emission dedupe commits only after
   the post is admitted.
-- Advisor model binding happens at the create boundary, not at generate: hosts
-  resolve a session's run model as `session.model ?? config default`, so
-  advisor sessions are created with the configured provider/model/variant
-  passed as the create-time `model` field. `ctx.session.generate` accepts only
-  `sessionID` + `prompt` and cannot carry a model.
+- On OpenCode v2.5.1+, the plugin uses `ctx.experimental.generate.text`,
+  passes the configured model and optional variant per call, forwards an
+  `AbortSignal`, and creates no advisor sessions or advisor database rows.
+  Since the host sends no system message, the reviewer prompt marks review data
+  blocks as untrusted data. Older hosts use `ctx.session.generate`, which
+  accepts only `sessionID` + `prompt`, so the configured model is bound at
+  advisor-session creation instead.
 
 ---
 
@@ -217,4 +221,4 @@ These proposals are ordered by impact on the advisor plugin:
 
 - **Target:** OpenCode V2 (the plugin uses ambient local types; zero runtime package dependencies)
 - **Validated against:** commit `0374d292327961f5afcbf9cea22a4a7ddc0345f9` (2026-07-24)
-- **Last updated:** 2026-09-18
+- **Last updated:** 2026-12-13

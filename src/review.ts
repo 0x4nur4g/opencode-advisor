@@ -1,5 +1,7 @@
 import type { AdvisorResponse, RuntimePluginContext, Severity } from "./context.js"
+import { resolveSessionlessTextGenerator } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
+import type { GenerateTextModelInput } from "./types.js"
 
 // ── Structured review outcome ────────────────────────────────────────────────
 
@@ -14,8 +16,8 @@ export type ReviewOutcome =
   | { kind: "context_overflow" }
   | { kind: "permanent"; error: string }
 
-// `ctx.session.generate()` is the verified one-shot review path. Keep it
-// explicitly tool-free because advisor agents may still advertise read tools.
+// Keep the review call explicitly tool-free because advisor agents may still
+// advertise read tools.
 const NO_TOOLS_REVIEW_SUFFIX = "\n\nThis is a single-response review. Do not call tools; use only the supplied transcript."
 
 // ── Bounded balanced first-top-level-object extractor ────────────────────────
@@ -203,12 +205,18 @@ export async function runReviewStructured(
   ctx: RuntimePluginContext,
   options: ParsedOptions,
   advisor: ParsedAdvisor,
-  sessionID: string,
+  sessionID: string | undefined,
   prompt: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  modelInput?: GenerateTextModelInput,
 ): Promise<ReviewOutcome> {
   if (signal?.aborted) return { kind: "aborted" }
+  const generateText = resolveSessionlessTextGenerator(ctx)
+  const sessionGenerate = ctx.session?.generate
+  if (!generateText && (!sessionID || typeof sessionGenerate !== "function")) {
+    return { kind: "permanent", error: "missing generation capability for advisor review" }
+  }
 
   const maxAttempts = 3
   // Bounded delay: 500ms, 1000ms, 2000ms for attempts 1, 2, 3
@@ -227,20 +235,45 @@ export async function runReviewStructured(
     }
 
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
     let onAbort: (() => void) | null = null
+    let onControllerAbort: (() => void) | null = null
 
     try {
       if (signal) {
         onAbort = () => controller.abort()
         signal.addEventListener("abort", onAbort, { once: true })
+        if (signal.aborted) controller.abort()
       }
 
+      const fullPrompt = `${prompt}${NO_TOOLS_REVIEW_SUFFIX}`
       const result = await Promise.race([
-        ctx.session.generate({ sessionID, prompt: `${prompt}${NO_TOOLS_REVIEW_SUFFIX}` }),
         new Promise<never>((_, reject) => {
-          controller.signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true })
+          onControllerAbort = () => reject(new Error("timeout"))
+          controller.signal.addEventListener("abort", onControllerAbort, { once: true })
+          if (controller.signal.aborted) onControllerAbort()
         }),
+        generateText
+          ? generateText(
+              {
+                prompt: fullPrompt,
+                ...(modelInput
+                  ? {
+                      model: {
+                        id: modelInput.id,
+                        providerID: modelInput.providerID,
+                        ...(modelInput.variant !== undefined ? { variant: modelInput.variant } : {}),
+                      },
+                    }
+                  : {}),
+              },
+              { signal: controller.signal },
+            )
+          : sessionGenerate!.call(ctx.session, { sessionID: sessionID!, prompt: fullPrompt }),
       ])
 
       const text = (result as { text?: string }).text ?? ""
@@ -252,7 +285,8 @@ export async function runReviewStructured(
 
       return outcome
     } catch (err) {
-      const classified = classifyError(err)
+      if (signal?.aborted) return { kind: "aborted" }
+      const classified = timedOut ? { kind: "timeout" as const } : classifyError(err)
 
       // Never retry non-transient failures
       if (classified.kind !== "transient" && classified.kind !== "timeout") {
@@ -267,6 +301,7 @@ export async function runReviewStructured(
     } finally {
       clearTimeout(timer)
       if (onAbort && signal) signal.removeEventListener("abort", onAbort)
+      if (onControllerAbort) controller.signal.removeEventListener("abort", onControllerAbort)
     }
   }
 
@@ -301,10 +336,19 @@ export async function runReview(
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(new DOMException("aborted", "AbortError")); return }
-    const timer = setTimeout(resolve, ms)
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+      reject(new DOMException("aborted", "AbortError"))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
     if (signal) {
-      const onAbort = () => { clearTimeout(timer); reject(new DOMException("aborted", "AbortError")) }
       signal.addEventListener("abort", onAbort, { once: true })
+      if (signal.aborted) onAbort()
     }
   })
 }

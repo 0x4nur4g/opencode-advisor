@@ -17,6 +17,7 @@ import type { AdvisorRuntime } from "./runtime.js"
 /** Bounded advisor-status view over `AdvisorRuntime.getStatus` for one session. */
 interface StatusView {
   status?: string
+  reviewMode?: string
   pending?: number
   desynced?: boolean
   cooldown?: number
@@ -40,6 +41,7 @@ function formatStatus(sessionID: string, view: StatusView): string {
   const lines: string[] = []
   lines.push(`advisor-status: ${sessionID}`)
   lines.push(`status: ${view.status ?? "unknown"} | epoch: ${view.epoch ?? 0}`)
+  if (view.reviewMode === "sessionless") lines.push("mode: sessionless")
   lines.push(
     `pending: ${view.pending ?? 0} | cooldown: ${view.cooldown ?? 0} | ` +
       `interrupted: ${view.interrupted === true} | desynced: ${view.desynced === true}`,

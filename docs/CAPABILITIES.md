@@ -1,7 +1,7 @@
 # Advisor Plugin Capability Matrix
 
 Clear separation of implemented server behavior from host-gated
-behavior and root-session limitations. This document is the canonical
+behavior and legacy root-session limitations. This document is the canonical
 reference for what the plugin can and cannot do at each integration layer.
 
 ---
@@ -16,8 +16,8 @@ OpenCode server process and handles all advisor review logic.
 | Plugin definition | implemented literal `{ id, setup }` default export | V2 entrypoint; no `Plugin.define` at runtime |
 | Hidden advisor agents with read-only tool allowlist | implemented `ctx.agent.transform` | One per persona, `hidden: true`, deny-all first + `read`/`glob`/`grep` allows; `websearch`/`webfetch` only with per-advisor `network: true`; mutating tools never allowed. Passive reviews remain tool-free (see Phase 5) |
 | Built-in default advisor | implemented omitted `advisors` + `enabled: true` | One built-in "Skeptic" persona bound to `defaultModel`, marked `[builtin]` in `advisor-status`; explicit `advisors` array replaces the default entirely; explicit `[]` registers none |
-| Deterministic generation sessions | implemented sha256-based IDs | One per project+persona, root sessions (no parentID) |
-| Transient text generation | implemented `ctx.session.generate` | Reviewer inference path; prompt includes an explicit no-tools instruction |
+| Sessionless transient generation | implemented `ctx.experimental.generate.text` (OpenCode v2.5.1+) | No advisor sessions or advisor database rows; forwards `AbortSignal` and routes model/variant per call. The prompt includes an explicit no-tools instruction and a stricter untrusted-data boundary for `system: []` |
+| Legacy transient generation | implemented `ctx.session.generate` fallback | Used when neither `ctx.experimental.generate.text` nor `ctx.generate.text` exists; deterministic advisor sessions bind the configured model at creation |
 | Event-driven step review | implemented `ctx.event.subscribe` | Volatile event stream with reconnect |
 | Context hook resync | implemented `ctx.session.hook("context")` | Fingerprint-based cursor, transcript isolation |
 | Durable synthetic advice | implemented `ctx.session.synthetic` | XML body + description + metadata |
@@ -32,7 +32,7 @@ OpenCode server process and handles all advisor review logic.
 | Health state machine | implemented disabled->ready->running->halted | Quota classification, health notices |
 | Estimated usage | implemented char/4 tokens | Labeled as estimates |
 | Commands: status/reset | implemented direct callback commands | `advisor-status` and `advisor-reset` read/mutate in-memory runtime state and deliver a notification via `ctx.session.synthetic`; notifications posted `resume:false` (recorded without scheduling execution — zero generation on invocation); zero model generation, no tool call. No model-callable tools |
-| Model resolution | implemented precedence: per-advisor > default > no_model | `followPrimary` accepted in config but deferred (skipped as follow_primary). Unresolved model = no_model, not silent fallback. The resolved ref is bound explicitly on the advisor session at creation (create-time `model: { id, providerID, variant? }`) — hosts resolve a session's run model from the session/config default otherwise — and `ctx.session.generate` accepts only sessionID+prompt, so binding must happen at the create boundary |
+| Model resolution | implemented precedence: per-advisor > default > no_model | `followPrimary` accepted in config but deferred (skipped as follow_primary). Sessionless generation routes the resolved model and optional variant on each call; the legacy fallback binds it at advisor-session creation. |
 
 ---
 
@@ -43,17 +43,17 @@ but cannot be implemented until the OpenCode V2 plugin API is extended.
 
 | Capability | Gate | Proposal |
 |---|---|---|
-| Child session lifecycle | `session.create` accepts `parentID` and `title` (v2.4.2+) | Wired in `src/runtime.ts`; falls back gracefully on legacy hosts |
-| Session cleanup | `session.remove` available (v2.4.2+) | Wired on `session.deleted` when no surviving primary shares the advisor session |
+| Legacy child session lifecycle | `session.create` accepts `parentID` and `title` (v2.4.2+) | Used only by hosts without sessionless text generation; sessionless mode creates no advisor child sessions |
+| Legacy session cleanup | `session.remove` available (v2.4.2+) | Used on `session.deleted` only for session-backed advisor sessions |
 | Exact generation usage | `generate` returns text only | UPSTREAM section 2 |
 | Generation cost attribution | no cost in generate result | UPSTREAM section 2 |
 | Hook name stability | `request` vs `context` divergence | UPSTREAM section 4 |
 
 ---
 
-## Child-Session Lifecycle
+## Legacy Child-Session Lifecycle
 
-The plugin passes `parentID` (the owning primary `sessionID`) and `title` (`Advisor: <name>`) to `ctx.session.create` so advisor sessions attach as child sessions rather than cluttering root session lists, and calls `ctx.session.remove` when a primary session is deleted (if no surviving primary in the same directory shares that advisor session).
+On hosts without sessionless text generation, the plugin passes `parentID` (the owning primary `sessionID`) and `title` (`Advisor: <name>`) to `ctx.session.create` so advisor sessions attach as child sessions rather than cluttering root session lists. It calls `ctx.session.remove` when a primary session is deleted if no surviving primary shares that advisor session. On OpenCode v2.5.1+, sessionless reviews avoid advisor session creation entirely.
 
 ### Legacy host fallback
 
@@ -84,8 +84,9 @@ is last-match-wins, so unmatched tools are dropped from the model's tool
 list entirely, not merely denied).
 
 The passive review path does not invoke these tools. It uses
-`ctx.session.generate()` with an explicit no-tools instruction. Read-only
-permissions are reserved for a future tool-capable review loop.
+`ctx.experimental.generate.text` on OpenCode v2.5.1+, or the legacy
+`ctx.session.generate()` fallback, with an explicit no-tools instruction.
+Read-only permissions are reserved for a future tool-capable review loop.
 
 ### Why network tools are opt-in
 
@@ -129,6 +130,6 @@ generation.
 ## Version Tracking
 
 - **Plugin version:** 0.1.0
-- **Target types:** hand-written ambient `src/types.ts` (zero runtime dependencies; `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). Plugin loading live-verified on opencode v2.0.5 (serve probe, 2026-09-17); agent/context-hook host surfaces not live-verified on every build.
+- **Target types:** hand-written ambient `src/types.ts` (zero runtime dependencies; `ctx.model`/`ctx.provider` split, `ctx.catalog` gone). Sessionless review generation is available on OpenCode v2.5.1+; older hosts use the legacy session-backed path.
 - **Hard interrupt:** available as an experimental opt-in (`delivery.hardInterruptBlockers`, default `false`). Probe evidence (opencode v2.0.15 single-file host-ordering probe, 2026-09-24) covers the resolved path only: the interrupt resolved in ~10ms in that probe, the plugin continuation survived, and interrupt-FIRST then synthetic `resume:true` wakes the stopped session with the note (one successor turn). The host documents no AbortSignal/deadline/cancellation guarantee for `ctx.session.interrupt`; the current call is a bare await and can hang review processing. No v2.0.16 advisors-v2 acceptance yet.
-- **Last updated:** 2026-09-24
+- **Last updated:** 2026-12-13

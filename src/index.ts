@@ -79,11 +79,14 @@ const plugin: Plugin = {
             try {
               const hook = await context.session.hook("context", (event) => runtime.onContext(event))
               if (alive) disposers.push(hook)
-              else await hook.dispose()
+              else {
+                await hook.dispose()
+                return
+              }
+              eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
               const commands = await registerAdvisorCommands(pluginCtx, runtime)
               if (alive) disposers.push(commands)
               else await commands.dispose()
-              eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
             } catch (err) {
               // Registration failures degrade to inert — sanitized, never raw stacks.
               console.error(`[opencode.advisors] ${err instanceof Error ? err.message : String(err)}`)
@@ -115,12 +118,12 @@ const plugin: Plugin = {
       const hook = await context.session.hook("context", (event) => runtime.onContext(event))
       disposers.push(hook)
 
+      // Start event consumption (background, never awaited)
+      eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
+
       // Register administrative notification commands (direct in-memory status/reset)
       const commands = await registerAdvisorCommands(pluginCtx, runtime)
       disposers.push(commands)
-
-      // Start event consumption (background, never awaited)
-      eventsPromise = runtime.consumeEvents(context.event.subscribe(), controller.signal)
 
       // ── Teardown: deterministic abort/stop/dispose ───────────────────────
       return async () => {
