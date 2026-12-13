@@ -1,6 +1,6 @@
-# opencode-advisors-v2
+# opencode-advisor
 
-Native OpenCode V2 advisor/watchdog plugin. Attaches passive reviewer personas to an OpenCode session. Each reviewer observes completed primary-agent model steps, independently checks for mistakes or drift, and emits at most one concise note (nit / concern / blocker).
+Native OpenCode advisor/watchdog plugin. Attaches passive reviewer personas to an OpenCode session. Each reviewer observes completed primary-agent model steps, independently checks for mistakes or drift, and emits at most one concise note (nit / concern / blocker).
 
 ## Install
 
@@ -11,7 +11,7 @@ Native OpenCode V2 advisor/watchdog plugin. Attaches passive reviewer personas t
 {
   "plugins": [
     {
-      "package": "github:0x4nur4g/opencode-advisors-v2",
+      "package": "github:0x4nur4g/opencode-advisor",
       "options": {
         "enabled": true,
         "defaultModel": "anthropic/claude-sonnet-4-5#medium",
@@ -24,7 +24,7 @@ Native OpenCode V2 advisor/watchdog plugin. Attaches passive reviewer personas t
 }
 ```
 
-Works on any machine with git access; pin a commit with `github:0x4nur4g/opencode-advisors-v2#<commit>` (or track the default branch with `github:0x4nur4g/opencode-advisors-v2#main`).
+Works on any machine with git access; pin a commit with `github:0x4nur4g/opencode-advisor#<commit>` (or track the default branch with `github:0x4nur4g/opencode-advisor#main`).
 
 **Local checkout:**
 
@@ -35,7 +35,7 @@ bun install          # dev dependencies only
 ```jsonc
 {
   "plugins": [
-    { "package": "/absolute/path/to/opencode-advisors-v2", "options": { "enabled": true } }
+    { "package": "/absolute/path/to/opencode-advisor", "options": { "enabled": true } }
   ]
 }
 ```
@@ -269,7 +269,7 @@ The script is named `bundle`, not `build`: lifecycle-named scripts (`build`, `pr
 ## API Exports
 
 ```ts
-import plugin, { parseOptions, AdvisorRuntime } from "opencode-advisors-v2"
+import plugin, { parseOptions, AdvisorRuntime } from "opencode-advisor"
 ```
 
 The root `index.ts` re-exports all three from `src/index.ts`.

@@ -51,7 +51,7 @@ Load the package through the V2 `plugins` configuration. No build is required fo
 {
   "plugins": [
     {
-      "package": "/absolute/path/to/opencode-advisors-v2",
+      "package": "/absolute/path/to/opencode-advisor",
       "options": { "enabled": true }
     }
   ]
