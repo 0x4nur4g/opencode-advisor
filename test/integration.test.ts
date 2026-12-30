@@ -2784,7 +2784,8 @@ describe("passive injection end-to-end", () => {
         { name: "Skeptic", instructions: "Challenge assumptions and cleanup risk. skeptic-marker" },
         { name: "Verifier", instructions: "Verify every claim against the transcript. verifier-marker" },
       ],
-      delivery: { hardInterruptBlockers: true },
+      // Default minSeverity is now "concern"; this test deliberately delivers a nit.
+      delivery: { hardInterruptBlockers: true, minSeverity: "nit" },
     })
     const runtime = new AdvisorRuntime(c, opts)
     const sessionID = "ses_inject_mixed_severity"
@@ -2969,7 +2970,8 @@ describe("hard interrupt delivery (attention parity)", () => {
     const { c, synthetics, interrupts } = hiCtx({
       noteFor: () => ({ severity: "nit", note: NIT_NOTE }),
     })
-    const runtime = new AdvisorRuntime(c, hiOpts())
+    // Default minSeverity is now "concern"; this test deliberately delivers a nit.
+    const runtime = new AdvisorRuntime(c, hiOpts({ delivery: { minSeverity: "nit" } }))
     const sessionID = "ses_hi_running_nit"
     await seedPrimary(runtime, sessionID)
 
@@ -3285,5 +3287,178 @@ describe("advisor model binding", () => {
 
     expect(createCalls).toHaveLength(0)
     expect(generateCalls).toHaveLength(0)
+  })
+})
+
+describe("minSeverity delivery threshold", () => {
+  type MsPost = { sessionID: string; text: string; metadata?: Record<string, unknown>; delivery?: string; resume?: boolean }
+  type MsNote = { severity: "nit" | "concern" | "blocker"; note: string }
+  interface MsInternals { emission: EmissionState; processing: boolean }
+
+  const SETTLE = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+    const start = Date.now()
+    while (!cond()) {
+      if (Date.now() - start > ms) throw new Error("condition not met within timeout")
+      await SETTLE(5)
+    }
+  }
+  function msInternals(runtime: AdvisorRuntime, sessionID: string): MsInternals {
+    return (runtime as unknown as { primaries: Map<string, MsInternals> }).primaries.get(sessionID)!
+  }
+  async function* msLifecycle(sessionID: string, msgID: string) {
+    yield { type: "session.execution.started", data: { sessionID } }
+    yield { type: "session.step.started", data: { sessionID, assistantMessageID: msgID } }
+    yield { type: "session.text.ended", data: { sessionID, assistantMessageID: msgID, text: "work" } }
+    yield { type: "session.step.ended", data: { sessionID, assistantMessageID: msgID } }
+  }
+  function msCtx(noteFor: (prompt: string, call: number) => MsNote) {
+    const synthetics: MsPost[] = []
+    const interrupts: Array<{ sessionID: string }> = []
+    const generateCalls: Array<{ sessionID: string; prompt: string }> = []
+    let call = 0
+    const c = mockCtx({
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        create: async (input?: { id?: string }) => ({ id: input?.id ?? "ses_new" }),
+        get: async () => ({ location: { directory: "/test/project" } }),
+        generate: async (input: { sessionID: string; prompt: string }) => {
+          generateCalls.push(input)
+          const n = noteFor(input.prompt, call++)
+          return { text: JSON.stringify({ action: "advise", severity: n.severity, note: n.note }) }
+        },
+        synthetic: async (input: MsPost) => { synthetics.push(input) },
+        prompt: async () => ({}),
+        command: async () => ({}),
+        interrupt: async (input: { sessionID: string }) => { interrupts.push(input); return { interrupted: true } },
+      },
+    } as any)
+    return { c, synthetics, interrupts, generateCalls }
+  }
+  function msOpts(over: Record<string, unknown> = {}) {
+    return parseOptions({
+      enabled: true,
+      defaultModel: "anthropic/claude-sonnet-4-5#medium",
+      advisors: [{ name: "Skeptic" }],
+      ...over,
+    })
+  }
+  function advisorStatus(runtime: AdvisorRuntime, sessionID: string, slug: string) {
+    const status = runtime.getStatus(sessionID) as { advisors: Array<{ slug: string; health: string; metrics: Record<string, number> }> }
+    return status.advisors.find((a) => a.slug === slug)!
+  }
+  async function runOne(runtime: AdvisorRuntime, sessionID: string, msgID = "m1") {
+    await seedPrimary(runtime, sessionID)
+    await runtime.consumeEvents(msLifecycle(sessionID, msgID))
+  }
+
+  it("default concern: nit suppressed (no synthetic/interrupt/cooldown, suppressed metric, healthy), concern and blocker deliver", async () => {
+    // nit suppressed under the default floor
+    {
+      const { c, synthetics, interrupts, generateCalls } = msCtx(() => ({ severity: "nit", note: "nit under default floor" }))
+      const runtime = new AdvisorRuntime(c, msOpts())
+      const sessionID = "ses_ms_default_nit"
+      await runOne(runtime, sessionID)
+      await waitFor(() => generateCalls.length === 1 && !msInternals(runtime, sessionID).processing)
+      await SETTLE(20)
+      expect(synthetics).toHaveLength(0)
+      expect(interrupts).toHaveLength(0)
+      expect(msInternals(runtime, sessionID).emission.cooldownRemaining).toBe(0)
+      const adv = advisorStatus(runtime, sessionID, "skeptic")
+      expect(adv.metrics.suppressedNotes).toBeGreaterThanOrEqual(1)
+      expect(["halted", "disabled", "retrying", "quota_exhausted"]).not.toContain(adv.health)
+    }
+    for (const severity of ["concern", "blocker"] as const) {
+      const { c, synthetics, interrupts } = msCtx(() => ({ severity, note: `${severity} note under default floor` }))
+      const runtime = new AdvisorRuntime(c, msOpts())
+      const sessionID = `ses_ms_default_${severity}`
+      await runOne(runtime, sessionID)
+      await waitFor(() => synthetics.length === 1)
+      expect(synthetics[0].text).toContain(`${severity} note under default floor`)
+      expect(interrupts).toHaveLength(0)
+    }
+  })
+
+  it("blocker floor: nit and concern suppressed, blocker delivers and hard-interrupts when opted in", async () => {
+    for (const severity of ["nit", "concern"] as const) {
+      const { c, synthetics, interrupts, generateCalls } = msCtx(() => ({ severity, note: `${severity} under blocker floor` }))
+      const runtime = new AdvisorRuntime(c, msOpts({ delivery: { minSeverity: "blocker", hardInterruptBlockers: true } }))
+      const sessionID = `ses_ms_blocker_floor_${severity}`
+      await runOne(runtime, sessionID)
+      await waitFor(() => generateCalls.length === 1 && !msInternals(runtime, sessionID).processing)
+      await SETTLE(20)
+      expect(synthetics).toHaveLength(0)
+      expect(interrupts).toHaveLength(0)
+      expect(msInternals(runtime, sessionID).emission.cooldownRemaining).toBe(0)
+    }
+    const { c, synthetics, interrupts } = msCtx(() => ({ severity: "blocker", note: "blocker at blocker floor" }))
+    const runtime = new AdvisorRuntime(c, msOpts({ delivery: { minSeverity: "blocker", hardInterruptBlockers: true } }))
+    const sessionID = "ses_ms_blocker_floor_blocker"
+    await runOne(runtime, sessionID)
+    await waitFor(() => synthetics.length === 1)
+    expect(synthetics[0].text).toContain("blocker at blocker floor")
+    expect(interrupts.map((i) => i.sessionID)).toEqual([sessionID])
+  })
+
+  it("nit floor: nit delivers normally", async () => {
+    const { c, synthetics, interrupts } = msCtx(() => ({ severity: "nit", note: "nit at nit floor" }))
+    const runtime = new AdvisorRuntime(c, msOpts({ delivery: { minSeverity: "nit" } }))
+    const sessionID = "ses_ms_nit_floor"
+    await runOne(runtime, sessionID)
+    await waitFor(() => synthetics.length === 1)
+    expect(synthetics[0].text).toContain("nit at nit floor")
+    expect(interrupts).toHaveLength(0)
+  })
+
+  it("mixed batch under default concern: nit dropped, concern from another advisor delivers without the nit", async () => {
+    const { c, synthetics, generateCalls } = msCtx((prompt) =>
+      prompt.includes("verifier-marker")
+        ? { severity: "concern" as const, note: "concern-note-kept" }
+        : { severity: "nit" as const, note: "nit-note-dropped" })
+    const runtime = new AdvisorRuntime(c, msOpts({
+      advisors: [
+        { name: "Skeptic", instructions: "skeptic-marker" },
+        { name: "Verifier", instructions: "verifier-marker" },
+      ],
+    }))
+    const sessionID = "ses_ms_mixed_default"
+    await runOne(runtime, sessionID)
+    await waitFor(() => synthetics.length === 1)
+    expect(generateCalls).toHaveLength(2)
+    expect(synthetics[0].text).toContain("concern-note-kept")
+    expect(synthetics[0].text).not.toContain("nit-note-dropped")
+  })
+
+  it("per-advisor override: nit-floor advisor's nit delivers while default-floor advisor's nit is suppressed", async () => {
+    const { c, synthetics } = msCtx((prompt) =>
+      prompt.includes("lenient-marker")
+        ? { severity: "nit" as const, note: "lenient-nit-kept" }
+        : { severity: "nit" as const, note: "strict-nit-dropped" })
+    const runtime = new AdvisorRuntime(c, msOpts({
+      advisors: [
+        { name: "Lenient", instructions: "lenient-marker", minSeverity: "nit" },
+        { name: "Strict", instructions: "strict-marker" },
+      ],
+    }))
+    const sessionID = "ses_ms_per_advisor_nit"
+    await runOne(runtime, sessionID)
+    await waitFor(() => synthetics.length === 1)
+    expect(synthetics[0].text).toContain("lenient-nit-kept")
+    expect(synthetics[0].text).not.toContain("strict-nit-dropped")
+  })
+
+  it("per-advisor blocker override suppresses its own concern", async () => {
+    const { c, synthetics, interrupts, generateCalls } = msCtx(() => ({ severity: "concern", note: "concern under advisor blocker floor" }))
+    const runtime = new AdvisorRuntime(c, msOpts({
+      advisors: [{ name: "Strict", minSeverity: "blocker" }],
+    }))
+    const sessionID = "ses_ms_per_advisor_blocker"
+    await runOne(runtime, sessionID)
+    await waitFor(() => generateCalls.length === 1 && !msInternals(runtime, sessionID).processing)
+    await SETTLE(20)
+    expect(synthetics).toHaveLength(0)
+    expect(interrupts).toHaveLength(0)
+    expect(msInternals(runtime, sessionID).emission.cooldownRemaining).toBe(0)
+    expect(advisorStatus(runtime, sessionID, "strict").metrics.suppressedNotes).toBeGreaterThanOrEqual(1)
   })
 })

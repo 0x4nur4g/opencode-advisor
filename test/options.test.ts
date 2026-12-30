@@ -1,6 +1,7 @@
 import { describe, it, expect } from "bun:test"
 import { parseOptions, parseModelRef, slugify } from "../src/options.js"
 import { advisorPermissionRules } from "../src/agents.js"
+import { SKEPTIC_INSTRUCTIONS } from "../src/prompts.js"
 
 describe("parseOptions", () => {
   it("returns disabled when explicitly disabled", () => {
@@ -84,6 +85,7 @@ describe("parseOptions", () => {
     expect(opts.delivery.immuneTurns).toBe(3)
     expect(opts.delivery.wakeOnTerminalBlocker).toBe(true)
     expect(opts.delivery.hardInterruptBlockers).toBe(false)
+    expect(opts.delivery.minSeverity).toBe("concern")
   })
 
   it("parses delivery.hardInterruptBlockers explicit true opt-in", () => {
@@ -100,6 +102,43 @@ describe("parseOptions", () => {
     expect(() =>
       parseOptions({ enabled: true, delivery: { hardInterruptBlockers: "yes" as unknown as boolean } }),
     ).toThrow(/hardInterruptBlockers/)
+  })
+
+  it("accepts each delivery.minSeverity value", () => {
+    for (const v of ["nit", "concern", "blocker"] as const) {
+      const opts = parseOptions({ enabled: true, delivery: { minSeverity: v } })
+      expect(opts.delivery.minSeverity).toBe(v)
+    }
+  })
+
+  it("strictly rejects invalid delivery.minSeverity with path-specific error", () => {
+    for (const v of ["critical", "CONCERN", "", 1, null, true] as unknown[]) {
+      expect(() =>
+        parseOptions({ enabled: true, delivery: { minSeverity: v as never } }),
+      ).toThrow(/options\.delivery\.minSeverity must be "nit", "concern", or "blocker"/)
+    }
+  })
+
+  it("parses per-advisor minSeverity (omitted -> undefined)", () => {
+    const opts = parseOptions({
+      enabled: true,
+      advisors: [
+        { name: "A" },
+        { name: "B", minSeverity: "nit" },
+        { name: "C", minSeverity: "blocker" },
+      ],
+    })
+    expect(opts.advisors[0].minSeverity).toBeUndefined()
+    expect(opts.advisors[1].minSeverity).toBe("nit")
+    expect(opts.advisors[2].minSeverity).toBe("blocker")
+  })
+
+  it("strictly rejects invalid advisors[].minSeverity with path-specific error", () => {
+    for (const v of ["critical", "CONCERN", "", 1, null, true] as unknown[]) {
+      expect(() =>
+        parseOptions({ enabled: true, advisors: [{ name: "A", minSeverity: v as never }] }),
+      ).toThrow(/options\.advisors\[0\]\.minSeverity must be "nit", "concern", or "blocker"/)
+    }
   })
 
   it("rejects maxParallel outside 1..8", () => {
@@ -155,7 +194,7 @@ describe("parseOptions", () => {
     expect(a.enabled).toBe(true)
     expect(a.model).toBeUndefined()
     expect(typeof a.instructions).toBe("string")
-    expect((a.instructions ?? "").length).toBeGreaterThan(0)
+    expect(a.instructions).toBe(SKEPTIC_INSTRUCTIONS)
   })
 
   it("does not register the built-in advisor when the plugin is disabled", () => {

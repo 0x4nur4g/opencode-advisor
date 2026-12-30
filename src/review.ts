@@ -2,6 +2,7 @@ import type { AdvisorResponse, RuntimePluginContext, Severity } from "./context.
 import { resolveSessionlessTextGenerator } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
 import type { GenerateTextModelInput } from "./types.js"
+import { NO_TOOLS_REVIEW_SUFFIX } from "./prompts.js"
 
 // ── Structured review outcome ────────────────────────────────────────────────
 
@@ -15,10 +16,6 @@ export type ReviewOutcome =
   | { kind: "quota" }
   | { kind: "context_overflow" }
   | { kind: "permanent"; error: string }
-
-// Keep the review call explicitly tool-free because advisor agents may still
-// advertise read tools.
-const NO_TOOLS_REVIEW_SUFFIX = "\n\nThis is a single-response review. Do not call tools; use only the supplied transcript."
 
 // ── Bounded balanced first-top-level-object extractor ────────────────────────
 

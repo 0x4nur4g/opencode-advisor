@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { Severity } from "./context.js"
+import { SKEPTIC_INSTRUCTIONS } from "./prompts.js"
 
 export interface AdvisorOptions {
   name: string
@@ -9,6 +10,8 @@ export interface AdvisorOptions {
   /** Opt-in network tools (websearch/webfetch) for this advisor. Default false. */
   network?: boolean
   instructions?: string
+  /** Optional per-advisor minimum severity; inherits `delivery.minSeverity` when omitted. */
+  minSeverity?: Severity
 }
 
 export interface ReviewOptions {
@@ -22,8 +25,10 @@ export interface ReviewOptions {
 export interface DeliveryOptions {
   immuneTurns?: number
   wakeOnTerminalBlocker?: boolean
-  /** Hard-interrupt a RUNNING primary on a blocker note, then wake it with the note. Default true; explicit false opts out. */
+  /** Hard-interrupt a RUNNING primary on a blocker note, then wake it with the note. Default false (opt-in); explicit true opts in. */
   hardInterruptBlockers?: boolean
+  /** Pre-delivery severity floor: notes below this are suppressed (emit nothing, no interrupt/cooldown). Default "concern". */
+  minSeverity?: Severity
 }
 
 export interface GuidanceOptions {
@@ -60,6 +65,7 @@ export interface ParsedAdvisor {
   followPrimary: boolean
   network: boolean
   instructions?: string
+  minSeverity?: Severity
   builtin?: boolean
 }
 
@@ -78,6 +84,7 @@ export interface ParsedOptions {
     immuneTurns: number
     wakeOnTerminalBlocker: boolean
     hardInterruptBlockers: boolean
+    minSeverity: Severity
   }
   guidance: {
     discoverWatchdog: boolean
@@ -215,10 +222,10 @@ const KNOWN_KEYS = new Set([
 ])
 
 const KNOWN_REVIEW_KEYS = new Set(["mode", "maxParallel", "timeoutMs", "maxInputChars", "syncBacklog"])
-const KNOWN_DELIVERY_KEYS = new Set(["immuneTurns", "wakeOnTerminalBlocker", "hardInterruptBlockers"])
+const KNOWN_DELIVERY_KEYS = new Set(["immuneTurns", "wakeOnTerminalBlocker", "hardInterruptBlockers", "minSeverity"])
 const KNOWN_GUIDANCE_KEYS = new Set(["discoverWatchdog", "ompPaths"])
 const KNOWN_LOGGING_KEYS = new Set(["level", "retainUpdates"])
-const KNOWN_ADVISOR_KEYS = new Set(["name", "enabled", "model", "followPrimary", "network", "instructions"])
+const KNOWN_ADVISOR_KEYS = new Set(["name", "enabled", "model", "followPrimary", "network", "instructions", "minSeverity"])
 
 function checkKeys(obj: Record<string, unknown>, known: Set<string>, path: string): string | undefined {
   for (const key of Object.keys(obj)) {
@@ -244,6 +251,13 @@ function requireIntRange(val: unknown, min: number, max: number, path: string): 
   return n
 }
 
+function requireSeverity(val: unknown, path: string): Severity {
+  if (val !== "nit" && val !== "concern" && val !== "blocker") {
+    throw new Error(`${path} must be "nit", "concern", or "blocker"`)
+  }
+  return val
+}
+
 function requireBool(val: unknown, path: string): boolean {
   if (typeof val !== "boolean") {
     throw new Error(`${path} must be a boolean`)
@@ -263,8 +277,7 @@ const BUILTIN_ADVISOR: ParsedAdvisor = {
   followPrimary: false,
   network: false,
   builtin: true,
-  instructions:
-    "You are the Skeptic: a sharp, economical reviewer. Challenge unstated assumptions, false claims, broken contracts, security/secret exposure, silent data loss, and unhandled failure paths. Judge only what is visible in the supplied update: do not penalize normal incremental tool use, truncated previews, or steps that may occur in adjacent turns. Default to silence when progress is sound. Reserve blocker strictly for high-confidence defects, active hazards, or false final claims; use concern for risky direction or unverified claims, and nit for minor cleanup.",
+  instructions: SKEPTIC_INSTRUCTIONS
 }
 
 // ── Main parse ────────────────────────────────────────────────────────
@@ -362,6 +375,10 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
   let hardInterruptBlockers = false
   if (deliveryRaw.hardInterruptBlockers !== undefined) {
     hardInterruptBlockers = requireBool(deliveryRaw.hardInterruptBlockers, "options.delivery.hardInterruptBlockers")
+  }
+  let minSeverity: Severity = "concern"
+  if (deliveryRaw.minSeverity !== undefined) {
+    minSeverity = requireSeverity(deliveryRaw.minSeverity, "options.delivery.minSeverity")
   }
 
   // ── guidance ─────────────────────────────────────────────────────
@@ -464,7 +481,12 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
       instructions = a.instructions
     }
 
-    advisors.push({ name: name.trim(), slug, enabled: aEnabled, model: aModel, followPrimary, network, instructions })
+    let aMinSeverity: Severity | undefined
+    if (a.minSeverity !== undefined) {
+      aMinSeverity = requireSeverity(a.minSeverity, `options.advisors[${i}].minSeverity`)
+    }
+
+    advisors.push({ name: name.trim(), slug, enabled: aEnabled, model: aModel, followPrimary, network, instructions, minSeverity: aMinSeverity })
   }
 
   // ── built-in default advisor ─────────────────────────────────────
@@ -487,7 +509,7 @@ export function parseOptions(raw: Readonly<Record<string, unknown>>): ParsedOpti
       maxInputChars,
       syncBacklog: syncBacklog as "off" | 1 | 3 | 5,
     },
-    delivery: { immuneTurns, wakeOnTerminalBlocker, hardInterruptBlockers },
+    delivery: { immuneTurns, wakeOnTerminalBlocker, hardInterruptBlockers, minSeverity },
     guidance: { discoverWatchdog, ompPaths },
     logging: { level, retainUpdates },
   }

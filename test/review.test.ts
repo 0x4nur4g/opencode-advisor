@@ -3,6 +3,7 @@ import { parseResponse, runReview } from "../src/review.js"
 import { parseOptions } from "../src/options.js"
 import { buildReviewerPrompt } from "../src/prompt.js"
 import type { RuntimePluginContext } from "../src/context.js"
+import { SKEPTIC_INSTRUCTIONS, BUILTIN_PERSONAS } from "../src/prompts.js"
 
 describe("parseResponse", () => {
   it("parses silence", () => {
@@ -94,5 +95,34 @@ describe("buildReviewerPrompt secret redaction (A4b)", () => {
     expect(prompt).toContain("</review-attention>")
     expect(prompt).toContain("<advisor-policy>")
     expect(prompt).toContain("</advisor-policy>")
+  })
+})
+
+describe("built-in Skeptic default prompt (src/prompts.ts)", () => {
+  it("stays silent on nits/cleanup and scrutinizes final/ship claims, retaining core checks", () => {
+    expect(SKEPTIC_INSTRUCTIONS).toContain("Stay silent on nits")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("minor style, wording, or cleanup")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("at least a concern")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("Scrutinize final and ship claims")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("tests, builds, checks, deploys, or fixes passed or are complete")
+    // Core Skeptic checks retained.
+    expect(SKEPTIC_INSTRUCTIONS).toContain("broken contracts")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("security or secret exposure")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("silent data loss")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("unhandled failure paths")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("normal incremental tool use")
+    expect(SKEPTIC_INSTRUCTIONS).toContain("truncated previews")
+  })
+
+  it("BUILTIN_PERSONAS.skeptic is SKEPTIC_INSTRUCTIONS", () => {
+    expect(BUILTIN_PERSONAS.skeptic).toBe(SKEPTIC_INSTRUCTIONS)
+  })
+
+  it("buildReviewerPrompt embeds the built-in Skeptic instructions in <persona-instructions>", () => {
+    const opts = parseOptions({ enabled: true })
+    const advisor = opts.advisors[0]
+    expect(advisor.slug).toBe("skeptic")
+    const prompt = buildReviewerPrompt(opts, advisor, null, [], "transcript", "terminal")
+    expect(prompt).toContain(`<persona-instructions>\n${SKEPTIC_INSTRUCTIONS}\n</persona-instructions>`)
   })
 })

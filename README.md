@@ -76,6 +76,7 @@ Key options (the full option set is defined in `src/options.ts`):
 | `review.timeoutMs` | `30000` | `1000..120000` |
 | `delivery.immuneTurns` | `3` | `0..20` |
 | `delivery.wakeOnTerminalBlocker` | `true` | Blocker on an idle-terminal session wakes it with the note; `false` queues instead |
+| `delivery.minSeverity` | `"concern"` | Pre-delivery floor: `"nit" \| "concern" \| "blocker"`. Notes below the floor emit nothing (no interrupt, no cooldown); `advisors[].minSeverity` optionally overrides it per advisor (inherits this when omitted) |
 | `delivery.hardInterruptBlockers` | `false` | Experimental opt-in. Blocker on a RUNNING session: interrupt the in-flight turn, then wake the stopped session with the note. The host documents no deadline/cancellation guarantee for `ctx.session.interrupt`; the bare call can stall review processing |
 
 Out-of-range values are rejected with a path-specific error, not silently clamped.
@@ -86,6 +87,12 @@ and marked `[builtin]` in `advisor-status` output. An explicit `advisors`
 array always replaces the default entirely (it is never merged), and an
 explicit empty array (`[]`) registers no advisors at all — a deliberate
 opt-out.
+
+The built-in Skeptic stays silent on nits, minor style, wording, and cleanup
+observations, and scrutinizes final/ship claims — flagging claims that tests,
+builds, checks, deploys, or fixes passed or are complete when the visible
+update contradicts them or lacks supporting evidence. All built-in prompt
+text lives in `src/prompts.ts`.
 
 ## Reviews and Controls
 
@@ -138,6 +145,12 @@ review command.
 normal chat message to the session it reviews — never a lower-priority,
 invisible inbox artifact. Blockers may additionally interrupt the running
 target session, experimental and opt-in (see below).
+
+`delivery.minSeverity` (default `"concern"`; optional per-advisor
+`advisors[].minSeverity` override) is a pre-delivery filter that runs before
+this parity logic: suppressed notes emit nothing and never trigger interrupts
+or arm cooldown. Delivered notes retain the full attention-parity semantics
+below.
 
 ### Delivery matrix
 

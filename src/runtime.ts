@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { RuntimePluginContext, Severity } from "./context.js"
 import { resolveSessionlessTextGenerator } from "./context.js"
 import type { ParsedAdvisor, ParsedOptions } from "./options.js"
-import { deterministicSessionID, advisorAgentID, parseModelRef } from "./options.js"
+import { deterministicSessionID, advisorAgentID, parseModelRef, severityRank } from "./options.js"
 import type { GenerateTextModelInput } from "./types.js"
 import type { StepBuffer, ReviewUpdate } from "./transcript.js"
 import { fingerprintMessages, prefixMatches, renderTranscript, isAdvisoryMessage, redactSecrets } from "./transcript.js"
@@ -895,6 +895,13 @@ export class AdvisorRuntime {
           return null
         }
 
+        const minSeverity = advisor.minSeverity ?? this.options.delivery.minSeverity
+        if (severityRank(outcome.severity) < severityRank(minSeverity)) {
+          if (metrics) recordSuppressed(metrics)
+          if (health) recordSuccess(health)
+          return null
+        }
+
         const result = checkEmission(rt.emission, advisor.name, outcome.severity, outcome.note, outcome.evidence, batchSeen)
         if (!result) {
           if (metrics) recordSuppressed(metrics)
@@ -946,10 +953,7 @@ export class AdvisorRuntime {
     const description = buildAdvisoryDescription(notes)
     const metadata = buildAdvisoryMetadata(updateID, notes)
 
-    const maxSeverity = notes.reduce((max, n) => {
-      const ranks: Record<Severity, number> = { nit: 0, concern: 1, blocker: 2 }
-      return ranks[n.severity] > ranks[max] ? n.severity : max
-    }, "nit" as Severity)
+    const maxSeverity = notes.reduce((max, n) => severityRank(n.severity) > severityRank(max) ? n.severity : max, "nit" as Severity)
 
     const decision = decideDelivery(rt.emission, maxSeverity, this.options.delivery.wakeOnTerminalBlocker)
 
